@@ -130,6 +130,9 @@ struct Rules {
     bool guest_lamps = true;
     bool guest_mark = true;
     bool full_rewards = true;
+    /// Down and revive (engine/docs/party/down_revive.md): a killing blow puts a
+    /// hunter down; teammates strike the body to revive. Off by default (a host from before it sends none: off).
+    bool down_revive = false;
     bool operator==(const Rules& o) const;
     bool operator!=(const Rules& o) const { return !(*this == o); }
 };

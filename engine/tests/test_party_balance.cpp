@@ -59,6 +59,16 @@ int main() {
     r.enemy_poise = 75;
     Rules back;
     assert(FromJson(ToJson(r), &back) && back == r);
+    // Down and revive: off by default, goes with the rules; a host from before it sends none: off.
+    {
+        Rules d;
+        assert(!d.down_revive);
+        d.down_revive = true;
+        Rules dback;
+        assert(FromJson(ToJson(d), &dback) && dback.down_revive && dback == d && dback != Rules{});
+        Rules old;
+        assert(FromJson("{\"rot\":true}", &old) && !old.down_revive);
+    }
     // 0.7.1: the kill record, the NPC mirror and Gather the party go with the rules; a host from
     // before them sends none: on.
     r.kill_record = false;

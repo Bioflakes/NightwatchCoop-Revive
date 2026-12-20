@@ -65,6 +65,7 @@ thread_local u64 t_attacker = 0;
 thread_local const Row* t_draw = nullptr;  // the draw row while our own call of the Bolt starter runs
 using HandlerFn = u64(BB_COOP_SYSV*)(u64, u64, u64, u64, u64, u64);
 HandlerFn g_handler = nullptr;
+std::atomic<HitObserver> g_observer{nullptr};
 using StarterFn = u64(BB_COOP_SYSV*)(u64, u64, u64);
 bool g_verbose = false;
 std::atomic<int> g_logged{0};
@@ -128,7 +129,10 @@ void DrawAfterHit(u64 damage_module, u64 attacker, u64 rec) {
 BB_COOP_SYSV u64 HitHandler(u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
     const u64 outer = t_attacker;
     t_attacker = a1;
+    const HitObserver obs = g_observer.load(std::memory_order_acquire);
+    if (obs) obs(a0, a1, a2, false);
     const u64 r = g_handler(a0, a1, a2, a3, a4, a5);
+    if (obs) obs(a0, a1, a2, true);
     if (g_draw_rows) DrawAfterHit(a0, a1, a2);
     t_attacker = outer;
     return r;
@@ -200,6 +204,10 @@ void LoadTable() {
 }
 
 }  // namespace
+
+u64 CurrentAttacker() { return t_attacker; }
+void SetHitObserver(HitObserver fn) { g_observer.store(fn, std::memory_order_release); }
+bool HitHookInstalled() { return g_handler != nullptr; }
 
 void Install() {
     static bool done = false;

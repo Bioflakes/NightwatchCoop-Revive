@@ -1287,8 +1287,8 @@ void DefineAll() {
 
     // ---- Party rules: Rot (party_balance, party_rot_rules.h): the death debuff and what else cleanses it ----
     AddPage("Party rules: Rot", "Правила: гниль",
-            "Host's rules: rot on death and what cleanses it: a boss, your killer, your Blood Echoes (bbport)",
-            "Правила хоста: гниль при смерти и что её снимает: босс, убийца, отголоски крови (bbport)");
+            "Host's rules: rot on death and what cleanses it: a boss, your killer, Echoes; down and revive (bbport)",
+            "Правила хоста: гниль и что её снимает: босс, убийца, отголоски; ранение и подъём (bbport)");
     host_rule(&Values::party_rot, "Rot on death", "Гниль при смерти",
               AddText("Each death stacks a penalty (up to 5), a lamp rest cleanses it. Off by default. Party rule",
                       "Каждая смерть - штраф (до 5 раз), отдых у фонаря снимает. По умолч. выкл. Правило группы"),
@@ -1329,6 +1329,15 @@ void DefineAll() {
                "Правило хоста: смерть может замедлить восстановление выносливости"},
               {"The host's rule: off, rot never touches your stamina recovery",
                "Правило хоста: выкл., гниль не трогает восстановление выносливости"});
+    // Down and revive: here, not on "Party rules: Deaths", whose six slots are full.
+    host_rule(&Values::party_down_revive, "Down and revive", "Ранение и подъём",
+              AddText("A killing blow puts a hunter down; teammates strike them to revive. Party rule",
+                      "Смертельный удар ранит охотника; союзники поднимают его ударами. Правило группы"),
+              [] { return ps::HostRuleOn(ps::HostRule::DownRevive); },
+              {"The host's rule: a killing blow puts you down until a teammate revives you",
+               "Правило хоста: смертельный удар ранит вас, пока союзник не поднимет"},
+              {"The host decides; off: a killing blow kills, as in the game",
+               "Решает хост; выкл.: смертельный удар убивает, как в игре"});
 
 
     // ---- Party rules: Enemies (party_balance.h): per extra hunter, the host's values count. ----

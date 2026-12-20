@@ -808,6 +808,17 @@ void runtime_pad_director_sticks(int lx,int ly,int rx,int ry) {
     for (int i=0;i<4;++i) __atomic_store_n(&director_axes[i],values[i],__ATOMIC_RELAXED);
 }
 uint32_t runtime_pad_last_buttons(void) { return __atomic_load_n(&last_sample_buttons,__ATOMIC_RELAXED); }
+/* Down and revive (gpu/shim/party/party_revive.cpp): a downed hunter's pad. runtime_pad_revive_mask: buttons held
+ * back from the game while down, its own variable ORed with director_mask where that is applied (the title's mask is
+ * untouched; the director's and the pad file's presses still pass). runtime_pad_raw_buttons: the last sample before
+ * any mask (Circle held to give up, R2 / L2 pressed). runtime_pad_revive_hold_move: while on, the left stick (movement,
+ * WASD too through the key bindings) reads as centred; the camera stick is untouched, and the director's stick
+ * override still wins. */
+static volatile uint32_t revive_mask, raw_sample_buttons;
+static volatile int revive_hold_move;
+void runtime_pad_revive_mask(uint32_t buttons) { __atomic_store_n(&revive_mask,buttons,__ATOMIC_RELAXED); }
+uint32_t runtime_pad_raw_buttons(void) { return __atomic_load_n(&raw_sample_buttons,__ATOMIC_RELAXED); }
+void runtime_pad_revive_hold_move(int on) { __atomic_store_n(&revive_hold_move,on ? 1 : 0,__ATOMIC_RELAXED); }
 /* When Cross or Circle last went down in what the game was handed (monotonic us, 0 = never): a confirm box
  * tells a fresh press from one still held from the window before it (gpu/shim/bbport_hifps.cpp; visy 0.8.0,
  * droogie/bbhost 602a958's idea). */
@@ -891,23 +902,38 @@ static void fresh_pad_update(void) {
 static void sample(PadData *d) {
     fresh_pad_update();
     sample_host(d);
-    if (bbgpu_overlay_captures_input()) { hold_after_capture=1; return; }
+    if (bbgpu_overlay_captures_input()) {
+        hold_after_capture=1;
+        __atomic_store_n(&raw_sample_buttons,0,__ATOMIC_RELAXED); /* no stale Circle while an overlay has the pad */
+        return;
+    }
     record_sample(d);
     read_inject();
     replay_sample(d);
-    d->buttons&=~(__atomic_load_n(&director_mask,__ATOMIC_RELAXED) & ~(injected.buttons|__atomic_load_n(&director_buttons,__ATOMIC_RELAXED)));
+    const uint32_t raw_buttons=d->buttons|injected.buttons|__atomic_load_n(&director_buttons,__ATOMIC_RELAXED);
+    d->buttons&=~((__atomic_load_n(&director_mask,__ATOMIC_RELAXED)|__atomic_load_n(&revive_mask,__ATOMIC_RELAXED))
+                  & ~(injected.buttons|__atomic_load_n(&director_buttons,__ATOMIC_RELAXED)));
     d->buttons|=injected.buttons;
     d->buttons|=__atomic_load_n(&director_buttons,__ATOMIC_RELAXED);
+    {   /* the revive mask holds back the analog triggers too (the game reads both), except injected / director presses */
+        const uint32_t rm=__atomic_load_n(&revive_mask,__ATOMIC_RELAXED);
+        const uint32_t pressed=injected.buttons|__atomic_load_n(&director_buttons,__ATOMIC_RELAXED);
+        if ((rm & BTN_L2) && !(pressed & BTN_L2)) d->l2=0;
+        if ((rm & BTN_R2) && !(pressed & BTN_R2)) d->r2=0;
+    }
     if (hold_after_capture) {
         if (d->buttons) { d->buttons=0; d->l2=d->r2=0; }
-        else hold_after_capture=0;
+        else if (!raw_buttons) hold_after_capture=0; /* released for real: a masked button still held keeps the hold */
     }
+    /* raw = before any mask; a button still held from before an overlay is not a fresh press (as for the game) */
+    __atomic_store_n(&raw_sample_buttons,hold_after_capture ? 0 : raw_buttons,__ATOMIC_RELAXED);
     if (injected.touch_side>=0) touch_click(d,injected.touch_side);
     else if ((d->buttons & BTN_TOUCHPAD) && !d->touch_count) touch_click(d,0);
     if (injected.buttons & BTN_L2) d->l2=255;
     if (injected.buttons & BTN_R2) d->r2=255;
     uint8_t *axes[4]={&d->left_x,&d->left_y,&d->right_x,&d->right_y};
     for (int i=0;i<4;++i) if (injected.stick[i]>=0) *axes[i]=(uint8_t)injected.stick[i];
+    if (__atomic_load_n(&revive_hold_move,__ATOMIC_RELAXED)) d->left_x=d->left_y=128;
     for (int i=0;i<4;++i) {
         const int value=__atomic_load_n(&director_axes[i],__ATOMIC_RELAXED);
         if (value>=0) *axes[i]=(uint8_t)value;

@@ -27,6 +27,7 @@ Notes that apply to several rows:
 | Guest respawn | `party_guest_respawn` | on | live | A guest who dies comes back at the host's last lamp and is summoned again, not sent home. |
 | Get up without a loading screen | `party_guest_revive_inplace` | on | live | A guest who dies gets up at the host's lamp with no loading screen (after a fall: the respawn load). Off: every death takes the respawn load. |
 | Refill guest supplies | `party_guest_refill` | on | live | Guests' vials and bullets refill when the host rests, dies or travels. |
+| Down and revive (Nightreign) | `party_down_revive` | off | live | A killing blow puts a hunter down instead of killing them. Teammates strike the downed hunter to revive them. Nobody left standing: the party wipes to the lamp. Notes: `docs/party/down_revive.md`. |
 | Stay in Chalice Dungeons | `party_chalice_rejoin` | on | live | A guest taken out of the host's dungeon by a death or forced trip is summoned back. Leaving by choice: use Rejoin. |
 | Level sync | `party_level_sync` | on | live | A hunter above the host's level range is scaled down in the host's world (less health, stamina, defence, resistance) and gets a blue icon by its name. Off: full stats. |
 | Phantom health cut | `party_phantom_hp` | on | live | Hunters who join have 30 % less maximum health. Off: full maximum health. |

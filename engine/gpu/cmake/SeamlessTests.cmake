@@ -170,6 +170,13 @@ target_include_directories(party-death-rules-test PRIVATE shim)
 
 set_target_properties(party-death-rules-test PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF)
 
+# Down and revive (party_revive_rules.h, header only; its event JSON uses net/json).
+# ninja -C out/gpu party-revive-rules-test
+add_executable(party-revive-rules-test EXCLUDE_FROM_ALL ../tests/test_party_revive_rules.cpp shim/net/json.cpp)
+target_compile_options(party-revive-rules-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(party-revive-rules-test PRIVATE shim)
+set_target_properties(party-revive-rules-test PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF)
+
 # Split travel notice text + rate limit (party_split_notice.h; visy 0.7.4).
 add_executable(party-split-notice-test EXCLUDE_FROM_ALL ../tests/test_party_split_notice.cpp)
 target_compile_options(party-split-notice-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)

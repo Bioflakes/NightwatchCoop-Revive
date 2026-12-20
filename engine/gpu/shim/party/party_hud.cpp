@@ -505,6 +505,32 @@ void MemberColour(int slot, float rgb[3]) {
     for (int i = 0; i < 3; ++i) rgb[i] = c[i];
 }
 
+int ReviveRingArcs(const float fill[3], float timer_fraction, bool timer_on, RingArc out[8]) {
+    constexpr std::uint32_t kCrimson = 0xFF140D6Eu, kGrey = 0xFF5A5E5Fu, kTrack = 0xFF414144u, kTimer = 0xFF3129A3u;
+    int n = 0;
+    for (int i = 0; i < 3; ++i) {
+        const float a0 = static_cast<float>(i * 120 + 3), span = 114.0f;
+        if (fill[i] < 0.0f) {
+            out[n++] = {a0, a0 + span, kGrey};
+            continue;
+        }
+        const float f = fill[i] > 1.0f ? 1.0f : fill[i];
+        if (f > 0.0f) out[n++] = {a0, a0 + span * f, kCrimson};
+        if (f < 1.0f) out[n++] = {a0 + span * f, a0 + span, kGrey};
+    }
+    if (timer_on) {
+        const float t = timer_fraction < 0.0f ? 0.0f : timer_fraction > 1.0f ? 1.0f : timer_fraction;
+        out[n++] = {0.0f, 360.0f, kTrack};
+        out[n++] = {0.0f, 360.0f * t, kTimer};
+    }
+    return n;
+}
+
+float ReviveRingRadius(float distance_m) {
+    const float r = 320.0f / (distance_m > 0.1f ? distance_m : 0.1f);
+    return r < 16.0f ? 16.0f : r > 40.0f ? 40.0f : r;
+}
+
 void ResetForTest() {
     std::lock_guard<std::mutex> lk(g_mu);
     g_board = Board{};

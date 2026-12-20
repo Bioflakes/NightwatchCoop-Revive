@@ -54,6 +54,9 @@ constexpr const char* kEventName = "b2";
 bool Requested();
 /// Test diagnostics: a boss health bar is up for a living chr; `who` = "boss bar N: name N chr H hp HP".
 bool BossBarLine(std::string* who);
+/// Host, main thread: the other members (`members`) and how many of them count as down for the party's wipe (their
+/// "member_down" reports or HP 0 seen: the count HostDeathIntercept uses). False when this is not the host.
+bool HostPartyDown(int* members, int* down);
 /// F5: true once after the host's game ended the co-op session by itself (BeginLeaveSession from the
 /// OnIrregularLeaveSession sites: its send queue past 1000 messages 0x178980d, the receive stall
 /// 0x1789cb4).

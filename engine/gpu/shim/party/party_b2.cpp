@@ -43,6 +43,7 @@
 #include "party_director.h"
 #include "party_pvp_rules.h"
 #include "party_death_rules.h"
+#include "party_revive.h"
 #include "party_split_notice.h"
 #include "party_kidnap_rules.h"
 #include "party_bossfog_rules.h"
@@ -5434,7 +5435,11 @@ std::vector<deathrules::MemberNow> MembersNow() {
 int DeadMemberCount(int* seen = nullptr) {
     const std::vector<deathrules::MemberNow> m = MembersNow();
     if (seen) {
-        *seen = deathrules::SeenDown(m);
+        std::vector<revive::MemberDownView> views;  // down and revive: a downed guest counts too, once
+        for (const deathrules::MemberNow& mn : m) {
+            views.push_back({mn.slot, mn.in_roster && mn.vitals_fresh && !mn.alive, mn.vitals_fresh && revive::MemberDown(mn.slot, nullptr)});
+        }
+        *seen = revive::SeenDownWithRevive(views);
     }
     std::lock_guard<std::mutex> lk(g_dead_mu);
     int slot = -1;
@@ -7688,7 +7693,7 @@ void GlowTick(double now) {
                 type == coop::glow::kEffectPaused ? "a live switch: the chrs' glow entries end" : "plays again");
         }
         const std::int32_t cur = Field<std::int32_t>(row, 0, r.sfx);
-        const bool row_off = coop::glow::RowOff(r.row, off, invader_look);
+        const bool row_off = coop::glow::RowOff(r.row, off, invader_look || coop::revive::KeepGlowRow(r.row));
         const std::int32_t want = coop::glow::WantedSfx(cur, r.sfx, row_off);
         if (want != cur && SafeWrite(row, &want, sizeof want)) {
             Log("glow: SpEffectVfxParam %u midst SFX %d -> %d (%s)", r.row, cur, want,
@@ -14890,6 +14895,15 @@ bool LocalSafeLanding(std::uint64_t player, const char* why, const float* ground
 } // namespace coop::b2
 
 namespace coop::b2 {
+bool HostPartyDown(int* members, int* down) {
+    if (Role() != RoleHost) return false;
+    int seen = 0;
+    const int m = MemberTaskCount(), reported = DeadMemberCount(&seen);
+    if (members) *members = m;
+    if (down) *down = deathrules::PartyDown(m, reported, seen);
+    return true;
+}
+
 bool ChaliceSummonStopped() {
     if (!dsummon::StopAfterEmptyLoads(g_empty_loads.load())) return false;
     if (!g_empty_notice.exchange(true)) {

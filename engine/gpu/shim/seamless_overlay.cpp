@@ -10,6 +10,7 @@
 #include "party/party_display_name.h"
 #include "party/party_ping.h"
 #include "party/party_pvp.h"
+#include "party/party_revive.h"
 #include "party/party_invade.h"
 #include "party/party_status.h"
 #include "party/world_warper.h"
@@ -446,6 +447,64 @@ void PartyHud() {
     ImGui::PopStyleVar(3);
     }
 
+    // Down and revive: a ring over each downed hunter in view (the game camera's space only; shown with the name tags
+    // off too), and our own ring with the give-up hint while we are down.
+    {
+        ImDrawList* rbg = ImGui::GetBackgroundDrawList();
+        const ImVec2 rdisplay = viewport->Size;
+        const auto draw_ring = [&](ImVec2 center, float r, const float fill[3], float timer, bool timer_on) {
+            party::hud::RingArc arcs[8];
+            const int n = party::hud::ReviveRingArcs(fill, timer, timer_on, arcs);
+            for (int k = 0; k < n; ++k) {
+                if (arcs[k].to_deg - arcs[k].from_deg < 0.5f) continue;
+                const bool is_timer = k >= n - (timer_on ? 2 : 0);  // the track and the timer arc: a thin outer ring
+                const float rr = is_timer ? 1.05f * r : 0.75f * r, th = is_timer ? 0.12f * r : 0.5f * r;
+                const float a0 = (arcs[k].from_deg - 90.0f) * 3.14159265f / 180.0f;
+                const float a1 = (arcs[k].to_deg - 90.0f) * 3.14159265f / 180.0f;
+                rbg->PathArcTo(center, rr, a0, a1, 32);
+                rbg->PathStroke(arcs[k].color, 0, th);
+            }
+        };
+        if (axes.camera) for (int i = 0; i < b.count; ++i) {  // the member rings need the game camera; ours does not
+            const party::hud::Companion& c = b.c[i];
+            coop::revive::StateMsg st;
+            if (!coop::revive::MemberDown(c.slot, &st) || !c.chr) continue;
+            float pos[3] = {c.pos[0], c.pos[1], c.pos[2]};
+            coop::PartyHudChrPos(c.chr, c.pos, pos);
+            const float d = party::hud::Distance(b.me_pos, pos);
+            if (d > 40.0f) continue;
+            const float head[3] = {pos[0], pos[1] + party::hud::kTagBarHeightM + 0.5f, pos[2]};
+            const party::hud::ScreenPoint sp =
+                party::hud::WorldToScreen(cam.view.data(), cam.proj.data(), head, rdisplay.x, rdisplay.y, 0.02f);
+            if (!sp.visible) continue;
+            coop::revive::DownState ds;
+            ds.segments = st.segments;
+            ds.total = st.total;
+            ds.left = st.left;
+            float fill[3];
+            for (int k = 0; k < 3; ++k) fill[k] = coop::revive::SegmentFill(ds, k);
+            draw_ring(ImVec2(sp.x, sp.y), party::hud::ReviveRingRadius(d), fill,
+                      std::clamp(static_cast<float>(st.timer_ms) / coop::revive::kTimerMs, 0.0f, 1.0f), st.timer_running);
+        }
+        float own_fill[3], own_timer = 1.0f;
+        bool own_on = false;
+        if (coop::revive::LocalDown() && coop::revive::LocalRing(own_fill, &own_timer, &own_on)) {
+            const ImVec2 center(rdisplay.x * 0.5f, rdisplay.y * 0.72f);
+            draw_ring(center, 40.0f, own_fill, own_timer, own_on);
+            // The button as the player's prompt setting names it (button_prompts: auto / keyboard / controller; the
+            // keyboard default for the game's Circle is Left Shift).
+            const int prompts = BbSettings::Get().button_prompts.load();
+            const char* hint =
+                prompts == BbSettings::PromptsKeyboard
+                    ? BbSettings::MenuText("Hold Left Shift to give up", "Удерживайте Left Shift, чтобы сдаться")
+                : prompts == BbSettings::PromptsController
+                    ? BbSettings::MenuText("Hold Circle (B) to give up", "Удерживайте «Круг» (B), чтобы сдаться")
+                    : BbSettings::MenuText("Hold Circle (B) or Left Shift to give up",
+                                           "Удерживайте «Круг» (B) или Left Shift, чтобы сдаться");
+            const ImVec2 ts = ImGui::CalcTextSize(hint);
+            rbg->AddText(ImVec2(center.x - ts.x * 0.5f, center.y + 40.0f * 1.17f + 12.0f), IM_COL32(220, 210, 190, 230), hint);
+        }
+    }
     // Name tags above the companions in view (only with the game camera in the player's space):
     // the overhead display (E2): name, plus level / health bar / deaths (party_overhead).
     if (!tags || !axes.camera) {
