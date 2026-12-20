@@ -32,7 +32,7 @@ bool Rules::operator==(const Rules& o) const {
            open_world == o.open_world && guest_revive_inplace == o.guest_revive_inplace &&
            guest_respawn == o.guest_respawn && guest_refill == o.guest_refill && chalice_rejoin == o.chalice_rejoin &&
            story_mirror == o.story_mirror && guest_lamps == o.guest_lamps && guest_mark == o.guest_mark &&
-           full_rewards == o.full_rewards;
+           full_rewards == o.full_rewards && down_revive == o.down_revive;
 }
 
 namespace {
@@ -42,7 +42,7 @@ std::vector<std::pair<const char*, B*>> Fields(R& r) {
             {"guest_respawn", &r.guest_respawn}, {"guest_refill", &r.guest_refill},
             {"chalice_rejoin", &r.chalice_rejoin}, {"story_mirror", &r.story_mirror},
             {"guest_lamps", &r.guest_lamps},     {"guest_mark", &r.guest_mark},
-            {"full_rewards", &r.full_rewards}};
+            {"full_rewards", &r.full_rewards},   {"down_revive", &r.down_revive}};
 }
 }  // namespace
 

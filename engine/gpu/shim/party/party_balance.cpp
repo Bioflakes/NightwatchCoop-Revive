@@ -36,6 +36,7 @@
 #include "party_perf.h"
 #include "party_phantom.h"
 #include "party_start.h"
+#include "party_revive.h"
 #include "party_rot_rules.h"
 #include "party_status.h"
 #include "party_travel.h"
@@ -996,6 +997,7 @@ Rules FromSettings() {
     r.open_world = v.party_open_world;
     r.guest_revive_inplace = v.party_guest_revive_inplace;
     r.guest_respawn = v.party_guest_respawn;
+    r.down_revive = v.party_down_revive;
     r.guest_refill = v.party_guest_refill;
     r.chalice_rejoin = v.party_chalice_rejoin;
     r.story_mirror = v.party_story_mirror;
@@ -1848,6 +1850,7 @@ void Tick(const GameSnapshot& s, party::PartyLink* link, bool host) {
         party::status::SetHostRule(HR::OpenWorld, r.open_world);
         party::status::SetHostRule(HR::GuestReviveInplace, r.guest_revive_inplace);
         party::status::SetHostRule(HR::GuestRespawn, r.guest_respawn);
+        party::status::SetHostRule(HR::DownRevive, r.down_revive);
         party::status::SetHostRule(HR::GuestRefill, r.guest_refill);
         party::status::SetHostRule(HR::ChaliceRejoin, r.chalice_rejoin);
         party::status::SetHostRule(HR::StoryMirror, r.story_mirror);
@@ -2036,6 +2039,7 @@ void Tick(const GameSnapshot& s, party::PartyLink* link, bool host) {
                 g_rest_alive.load() ? "not up again yet" : "dead at the warp");
         } else {
             CleanseRot(r, "lamp rest", now, st);
+            coop::revive::OnLampRest();  // down and revive: a lamp rest resets the down count (whatever the rot rule)
         }
     }
     // Playtest 1 #21: the lamp's menu opened (also when nobody travels) is a rest, as ERSC's grace.
@@ -2065,6 +2069,7 @@ void Tick(const GameSnapshot& s, party::PartyLink* link, bool host) {
             std::snprintf(why, sizeof why, "lamp menu at lamp %u (spot %.1f m, lamp %.1f m, dialog %d)", lamp, spot_m,
                           obj_m, dialog);
             CleanseRot(r, why, now, st);
+            coop::revive::OnLampRest();  // down and revive: the lamp menu counts as a rest too
         } else if (lamp && spot_m >= 0 && spot_m < 15.0f) {
             Log("dialog %d opened %.1f m from lamp %u's spot (lamp %.1f m): no lamp menu, not a rest", dialog, spot_m,
                 lamp, obj_m);

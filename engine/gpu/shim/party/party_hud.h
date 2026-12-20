@@ -352,6 +352,19 @@ float TagTextTop(float anchor_y, float text_h, bool with_bar, float bar_h, float
 /// Steady clock in ms (the board's timestamps).
 std::int64_t NowMs();
 
+/// Down and revive's ring over a downed hunter: arcs in degrees (0 at the top, clockwise), colours in ImGui's
+/// IM_COL32 layout 0xAABBGGRR. Per segment `i` (spans i*120+3 .. i*120+117): `fill[i] < 0` one grey arc; else a crimson
+/// arc over `fill[i]` of the span and a grey one for the rest. With `timer_on`: a track arc 0..360 and the timer arc
+/// from 0 to 360 * timer_fraction. Returns the arcs written (at most 8).
+struct RingArc {
+    float from_deg;
+    float to_deg;
+    std::uint32_t color;
+};
+int ReviveRingArcs(const float fill[3], float timer_fraction, bool timer_on, RingArc out[8]);
+/// The ring's radius in pixels at `distance_m`: clamp(320 / distance, 16, 40).
+float ReviveRingRadius(float distance_m);
+
 /// Tests: back to the start.
 void ResetForTest();
 

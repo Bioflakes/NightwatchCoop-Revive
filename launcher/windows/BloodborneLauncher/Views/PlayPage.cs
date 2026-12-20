@@ -254,7 +254,8 @@ public sealed partial class PlayPage : LauncherPage
 
         IniToggles(Section(L.T("Death and revival"), Hosting),
             ("party_guest_respawn", L.T("Guest respawn"), true), ("party_guest_revive_inplace", L.T("Get up without a loading screen"), true),
-            ("party_guest_refill", L.T("Refill guest supplies"), true));
+            ("party_guest_refill", L.T("Refill guest supplies"), true),
+            ("party_down_revive", L.T("Down and revive (Nightreign)"), false));
 
         IniToggles(Section(L.T("World and story"), Hosting),
             ("party_kill_record", L.T("Enemies stay dead"), true), ("party_open_world", L.T("Remove multiplayer barriers"), true),
@@ -1361,6 +1362,7 @@ public sealed partial class PlayPage : LauncherPage
         "party_open_any_level" => L.T("An open game is held to the game's co-op level range (a level 100 host takes 60 to 140). On: any level can join it, and nobody is removed later. Password and party-code joins never had a range; invaders keep theirs."),
         "party_open_world" => L.T("Removes co-op walls on area borders so the party can walk anywhere. The host's rule: guests follow it."),
         "party_guest_respawn" => L.T("A guest who dies comes back at the host's last lamp and is summoned again, instead of being sent home. The host's rule: guests follow it."),
+        "party_down_revive" => L.T("A killing blow puts a hunter down instead of killing them. Teammates strike the downed hunter to revive them. Nobody left standing: the party wipes to the lamp."),
         "party_guest_refill" => L.T("Guests' Blood Vials and Quicksilver Bullets refill when the host rests, dies or travels. The host's rule: guests follow it."),
         "party_chalice_rejoin" => L.T("If a death or forced trip takes a guest out of the host's dungeon, the guest is summoned back. Leaving by choice: use Rejoin. The host's rule."),
         "party_guest_mark" => L.T("A guest's Hunter's Mark asks whether to travel alone or with the party; off uses the game's own behavior. Takes effect on the next game start."),

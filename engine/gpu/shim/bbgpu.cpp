@@ -560,6 +560,7 @@ extern "C" void bbnet_initialize(void);
 #include "party/coop_hooks.h"
 #include "party/lamp_travel.h"
 #include "party/hit_effects.h"
+#include "party/party_revive.h"
 #include "party/animated_attachments.h"
 #include "party/weapon_clip_groups.h"
 #include "party/sounds.h"
@@ -663,6 +664,7 @@ extern "C" void bbgpu_patch_image(unsigned char* image, uint64_t size) {
     coop::areacheck::Install();  // the area check: hands-off GPU benchmark, only with BB_AREA_CHECK
     coop::b2::InstallOwnWorldTypeGuard();  // own-world chr type repair, every mode (party save played offline)
     coop::hiteffects::Install();  // 0.3.0 feature hit_effects (mods' hit overlay table; BB_HIT_EFFECTS=0: off)
+    coop::revive::Install();  // down and revive: the IsNoDead filter (BB_PARTY_DOWN_REVIVE_HOOK=0: not installed)
     coop::clipgroups::Install();  // 0.3.0 feature weapon_clip_groups (mods' weapon clip groups; BB_WEAPON_CLIP_GROUPS=0: off)
     coop::sounds::Install();  // 0.3.0 feature sounds (mods' WAVs for game sound events; BB_SOUNDS=0: off)
     coop::attachments::Install();  // feature animated_attachments (mods' parts in model slots 15 / 16 while a SpEffect is on; BB_ANIMATED_ATTACHMENTS=0: off)

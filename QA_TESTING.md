@@ -81,7 +81,8 @@ first wait (up to `--wait-games`, 30 min) for games already running on the PC (a
 user's game): a `not run: other games still running` row is a busy PC, not a failure to triage. A failing
 row stops 5 s after a crash line, and at its deadline the harness stops every game at once, so the note's
 first line says how the run ended. The release rows are `join`, `bossregion`, `core`, `deaths`, `boss`,
-`guestrest`, `loadgap`, `invade`, `relay`, `relaykill` and `unreachable`: up to ~47 min of game time (2790 s
+`guestrest`, `loadgap`, `invade`, `relay`, `relaykill`, `unreachable`,
+`revive_timer`, `revive_strikes`, `revive_wipe`, `revive_off` and `revive_boss`: up to ~54 min of game time (3210 s
 of row deadlines; the relay rows and `unreachable` add 810 s). A change runs `join` unless `--scenario` names rows.
 
 ## 2. Co-op rows: the game plays itself

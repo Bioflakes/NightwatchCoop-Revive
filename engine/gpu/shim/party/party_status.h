@@ -128,6 +128,7 @@ enum class HostRule { Rot, HostRevive, HostLimboRevive, KillRecord, NpcMirror, G
                       LayerTravel,  // 0.7.7 (CL-48ee07): a Chalice Dungeon lamp lists the dungeon's lit lamps for the party
                       RotExtra,  // 0.8.0 (C4): the death debuff may also take stamina recovery
                       Invaders,  // Nightwatch 0.3.0: the host allows invaders (cheats are off in such a world)
+                      DownRevive,  // down and revive: a killing blow puts a hunter down until a teammate revives
                       Count };
 void SetHostRule(HostRule rule, bool on);
 bool HostRuleOn(HostRule rule);

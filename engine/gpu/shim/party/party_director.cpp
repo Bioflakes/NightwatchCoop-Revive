@@ -68,6 +68,7 @@ extern "C" void bbgpu_request_quit(void);  // bbgpu.cpp: the window's close butt
 #include "party_chat.h"
 #include "nav_walk.h"
 #include "party_pvp.h"
+#include "party_revive.h"
 #include "../bbport_game_menu.h"
 
 #include "../net/bbnet_internal.h"
@@ -5971,6 +5972,7 @@ void PartyDirector::Tick() {
     if (role != PartyRole::None) PARTY_PERF_CALL(enemyai::Tick(s, role == PartyRole::Guest));  // a lone guest's enemies' AI
     // I1 friendly fire / PvP (party_pvp.h): the party rule on this game's team tables.
     if (role != PartyRole::None) PARTY_PERF_CALL(pvp::Tick(s, role == PartyRole::Host));
+    PARTY_PERF_CALL(revive::Tick(s, link, role == PartyRole::Host));  // down and revive (also with no party: ends a down, clears the pad)
     // B1: the host's warps go to every guest (reliable: replayed to a member who reconnects).
     if (link && role == PartyRole::Guest) {
         StoryIntent up;

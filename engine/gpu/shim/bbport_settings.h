@@ -369,6 +369,7 @@ struct Values {
     /// Each player's own (applies while it is a guest, or to its own world):
     std::atomic<bool> party_guest_revive_inplace{true}; ///< a guest gets up at the lamp without a load
     std::atomic<bool> party_guest_respawn{true};  ///< a dead guest comes back at the host's lamp
+    std::atomic<bool> party_down_revive{false};   ///< a killing blow puts a hunter down; teammates revive (host's rule)
     std::atomic<bool> party_guest_refill{true};   ///< vials / bullets refilled with the host's
     std::atomic<bool> party_chalice_rejoin{true}; ///< a guest stays with / comes back to the host's Chalice Dungeon
     std::atomic<bool> party_guest_mark{true};     ///< guests can use the Hunter's Mark

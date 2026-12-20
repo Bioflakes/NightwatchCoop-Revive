@@ -565,7 +565,7 @@ static void RulesPages() {
     const V deaths = {u"Host gets up, no load", u"Up after boss kill", u"Anyone can be abducted",
                       u"Guest gets up, no load", u"Respawn at host's lamp", u"Refill vials, bullets"};
     // 0.7.2: rot and what else cleanses it, the host's rules, on a page of their own.
-    const V rot = {u"Rot on death", u"Rot: boss kill cleanses", u"Rot: kill your killer", u"Rot: echoes back", u"Rot: stamina recovery"};
+    const V rot = {u"Rot on death", u"Rot: boss kill cleanses", u"Rot: kill your killer", u"Rot: echoes back", u"Rot: stamina recovery", u"Down and revive"};
     const V world = {u"Friendly fire / PvP", u"Full health in PvP", u"Shared lamps", u"Guests bring their lamps",
                    u"Chalice layer travel"};
     const V travel = {u"Guests use lamps", u"Guests use Hunter's Mark", u"Open world", u"Stay in Chalice Dungeons",

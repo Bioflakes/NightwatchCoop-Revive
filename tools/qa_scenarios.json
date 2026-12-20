@@ -660,5 +660,253 @@
         "server relay: host: the relay server did not answer"
       ]
     ]
+  },
+  "revive_timer": {
+    "about": "Down and revive (the host's rule): the guest is put down by the test switch, the host sees the downed glow, nobody strikes, and the down timer ends it in a real death.",
+    "seconds": 240,
+    "host": "",
+    "guest": "",
+    "host_env": {
+      "BB_PARTY_DOWN_REVIVE": "1"
+    },
+    "guest_env": {
+      "BB_PARTY_DOWN_REVIVE_TEST": "20"
+    },
+    "expect": [
+      [
+        "host",
+        "cooperators 0 -> 1"
+      ],
+      [
+        "guest",
+        "revive: test: lethal hit: down"
+      ],
+      [
+        "guest",
+        "revive: down: 1 segment\\(s\\)"
+      ],
+      [
+        "host",
+        "slot \\d body glow: SpEffect 9026 on"
+      ],
+      [
+        "guest",
+        "revive: down ended in death \\(timer\\)"
+      ],
+      [
+        "host",
+        "slot \\d body glow: SpEffect 9026 off"
+      ]
+    ]
+  },
+  "revive_strikes": {
+    "about": "Down and revive: the guest is moved to a fixed spot and put down by the test switch; the host moves beside the body, faces it and presses R1 until the strikes revive the guest.",
+    "seconds": 270,
+    "guest": "guest_move=-193:-28.65:68.5@8",
+    "host": "host_move=-193:-28.65:70.0:3.14159@24,host_press=0x4:lock@1.2,host_press=0x4:lock@1.2,host_press=0x4:lock@1.2,host_press=0x4:lock@1.2,host_press=0x800@1.2,host_press=0x800@1.2,host_press=0x800@1.2,host_press=0x800@1.2,host_press=0x800@1.2,host_press=0x800@1.2,host_press=0x800@1.2,host_press=0x800@1.2,host_press=0x800@1.2",
+    "host_env": {
+      "BB_PARTY_DOWN_REVIVE": "1"
+    },
+    "guest_env": {
+      "BB_PARTY_DOWN_REVIVE_TEST": "14"
+    },
+    "expect": [
+      [
+        "host",
+        "cooperators 0 -> 1"
+      ],
+      [
+        "guest",
+        "revive: test: lethal hit: down"
+      ],
+      [
+        "host",
+        "travel step \\d+/\\d+: host_press"
+      ],
+      [
+        "host",
+        "host_press 0x800.*lock-on 1"
+      ],
+      [
+        "guest",
+        "revive: revived"
+      ],
+      [
+        "host",
+        "slot \\d body glow: SpEffect 9026 off"
+      ]
+    ],
+    "forbid": [
+      [
+        "guest",
+        "down ended in death"
+      ]
+    ]
+  },
+  "revive_wipe": {
+    "about": "Down and revive: a host and two guests are each put down by the test switch within a few seconds (once all three are in). Nobody stands, so the downs end as a party wipe, not by the timer, and everyone respawns.",
+    "seconds": 330,
+    "guests": 2,
+    "host": "",
+    "guest": "",
+    "host_env": {
+      "BB_PARTY_DOWN_REVIVE": "1",
+      "BB_PARTY_DOWN_REVIVE_TEST": "28:3"
+    },
+    "guest_env": {
+      "BB_PARTY_DOWN_REVIVE_TEST": "20:3"
+    },
+    "guest2_env": {
+      "BB_PARTY_DOWN_REVIVE_TEST": "24:3"
+    },
+    "expect": [
+      [
+        "host",
+        "cooperators 1 -> 2"
+      ],
+      [
+        "guest",
+        "revive: test: lethal hit: down"
+      ],
+      [
+        "guest2",
+        "revive: test: lethal hit: down"
+      ],
+      [
+        "host",
+        "revive: test: lethal hit: down"
+      ],
+      [
+        "host",
+        "revive: down ended in death \\(wipe\\)"
+      ],
+      [
+        "guest",
+        "revive: down ended in death \\(wipe\\)"
+      ],
+      [
+        "guest2",
+        "revive: down ended in death \\(wipe\\)"
+      ],
+      [
+        "host",
+        "a wipe; the party respawns together \\(one load\\)"
+      ],
+      [
+        "guest",
+        "own respawn records put back after the death follow"
+      ],
+      [
+        "guest2",
+        "own respawn records put back after the death follow"
+      ]
+    ],
+    "forbid": [
+      [
+        "host",
+        "down ended in death \\(timer\\)"
+      ],
+      [
+        "guest",
+        "down ended in death \\(timer\\)"
+      ],
+      [
+        "guest2",
+        "down ended in death \\(timer\\)"
+      ]
+    ]
+  },
+  "revive_off": {
+    "about": "Down and revive switched off (the host's rule): the guest takes a lethal hit and really dies; nobody goes down, no glow, and the guest respawns.",
+    "seconds": 240,
+    "host": "",
+    "guest": "",
+    "host_env": {
+      "BB_PARTY_DOWN_REVIVE": "0"
+    },
+    "guest_env": {
+      "BB_PARTY_DOWN_REVIVE_TEST": "20"
+    },
+    "expect": [
+      [
+        "host",
+        "cooperators 0 -> 1"
+      ],
+      [
+        "guest",
+        "\"down_revive\":false"
+      ],
+      [
+        "guest",
+        "revive: test: lethal hit: death"
+      ],
+      [
+        "guest",
+        "revive: death, penalty reset"
+      ]
+    ],
+    "forbid": [
+      [
+        "guest",
+        "revive: down: \\d+ segment"
+      ],
+      [
+        "guest",
+        "lethal hit: down"
+      ],
+      [
+        "host",
+        "body glow: SpEffect 9026 on"
+      ],
+      [
+        "host",
+        "revive: slot \\d body on team 21"
+      ]
+    ]
+  },
+  "revive_boss": {
+    "about": "Down and revive in a boss fight: the host goes down in Gascoigne's fog (the test switch's lethal hit 10 s after the boss bar is up, or the boss's own blow if it comes first) (the guest is invincible there, so only the host goes down). The 15 s down timer does not run in a boss fight: the host is still down 40 s or more later, and the down ends only when the guest dies too (a wipe), never by the timer.",
+    "seconds": 420,
+    "env": {
+      "BB_PARTY_PROGRESS_TEST_CLEAR": "12411800,12411802,12411803,12414800,12414801,12414802,12414223,2412,9457,2410"
+    },
+    "host": "host_warp=2412953@8^1",
+    "guest": "guest_obj=2411810@20%m24_01,guest_press=0x4000@2%m24_01!,guest_press=0x4000@2%m24_01!,guest_move=-49.4:-40.8:70.8@4%m24_01,guest_die@75%m24_01~",
+    "host_env": {
+      "BB_PARTY_DOWN_REVIVE": "1",
+      "BB_PARTY_DOWN_REVIVE_TEST": "10:2:b"
+    },
+    "expect": [
+      [
+        "host",
+        "cooperators 0 -> 1"
+      ],
+      [
+        "guest",
+        "travel step \\d+/\\d+: guest_obj"
+      ],
+      [
+        "host",
+        "revive: down: \\d segment"
+      ],
+      [
+        "guest",
+        "travel step \\d+/\\d+: guest_die"
+      ],
+      [
+        "host",
+        "revive: down ended in death \\(wipe\\)"
+      ]
+    ],
+    "forbid": [
+      [
+        "host",
+        "down ended in death \\(timer\\)"
+      ],
+      [
+        "guest",
+        "down ended in death \\(timer\\)"
+      ]
+    ]
   }
 }

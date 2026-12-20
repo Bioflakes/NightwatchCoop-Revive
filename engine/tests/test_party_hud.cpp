@@ -547,7 +547,21 @@ void PingFormat() {
     assert(party::hud::PingQuality(160) == 2 && party::hud::PingQuality(900) == 2);
 }
 
+static void ReviveRing() {
+    using namespace party::hud;
+    RingArc a[8];
+    const float one[3] = {1.0f, -1.0f, -1.0f};
+    const int n = ReviveRingArcs(one, 0.5f, true, a);
+    assert(n == 5);  // 3 segments + track + timer
+    assert(a[0].color == 0xFF140D6Eu && a[0].from_deg == 3.0f && a[0].to_deg == 117.0f);
+    assert(a[1].color == 0xFF5A5E5Fu);
+    const float half[3] = {1.0f, 1.0f, 0.5f};
+    assert(ReviveRingArcs(half, 0.0f, false, a) == 4);  // 2 full + 1 split into crimson and grey, no timer
+    assert(ReviveRingRadius(10.0f) == 32.0f && ReviveRingRadius(1.0f) == 40.0f && ReviveRingRadius(100.0f) == 16.0f);
+}
+
 int main() {
+    ReviveRing();
     PingFormat();
     BossBarLayout();
     NoticeLayout();
