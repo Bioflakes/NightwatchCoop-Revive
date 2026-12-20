@@ -26,7 +26,8 @@ host's setting, so everyone needs this same build.
 - **You have 15 seconds.** The timer pauses while someone is hitting you, and **it does not run during boss
   fights**. If it runs out, you die as normal. You can also hold Circle for 2 seconds to give up.
 - **Going down again gets harder.** The first time the ring has one segment, then two, then three. It
-  resets when you rest at a lamp, visit the Hunter's Dream, or die.
+  eases off by one step for every 3 minutes you stay on your feet, and resets when you rest at a lamp,
+  visit the Hunter's Dream, or die.
 - **Enemies leave you alone** while you are down and go for a hunter who is still standing. Your body
   glows red so teammates can find it.
 - **If nobody is left standing, it is a wipe**, and the party respawns together in one loading screen.
