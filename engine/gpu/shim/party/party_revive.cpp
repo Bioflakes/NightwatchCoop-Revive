@@ -954,21 +954,23 @@ void Tick(const GameSnapshot& s, party::PartyLink* link, bool host) {
     if (g_lamp_rest.exchange(false) || (in_world && InHuntersDream(s.map_id))) t.penalty.Rest();
     if (in_world && !t.have_down && !g_down.load() && hp > 0) t.penalty.Tick(now);
 
-    // BB_PARTY_DOWN_REVIVE_TEST=<s>[:<n>]: for the co-op scenarios, this hunter takes one lethal hit s seconds after n
+    // BB_PARTY_DOWN_REVIVE_TEST=<s>[:<n>[:b]]: for the co-op scenarios, this hunter takes one lethal hit s seconds after n
     // players (this one included; default 1) are alive in the session: HP 0, then the game's IsNoDead question as a hit
     // damage check asks it (the test director's kills never reach IsNoDead). With the rule on the hunter goes down; off,
     // the game's own death follows.
     static int test_s = 0, test_n = 1;
+    static char test_boss = 0;  // "<s>:<n>:b": the clock starts once a boss bar is up
     static const bool testing = [] {
         const char* v = std::getenv("BB_PARTY_DOWN_REVIVE_TEST");
-        return v && std::sscanf(v, "%d:%d", &test_s, &test_n) >= 1 && test_s > 0;
+        return v && std::sscanf(v, "%d:%d:%c", &test_s, &test_n, &test_boss) >= 1 && test_s > 0;
     }();
     static i64 test_at = 0;
+    if (testing && t.have_down) test_at = -1;  // a real down came first: the aid has done its job
     if (testing && test_at >= 0 && session && in_world && hp > 0 && !t.have_down) {
         int alive = 1;
         if (!test_at) {
             for (const MemberView& m : OthersView(link, t, host, false)) alive += m.fresh && m.alive;
-            if (alive >= test_n) test_at = now + test_s * 1000;
+            if (alive >= test_n && (test_boss != 'b' || b2::BossBarLine(nullptr))) test_at = now + test_s * 1000;
         }
         if (test_at && now >= test_at) {
             test_at = -1;

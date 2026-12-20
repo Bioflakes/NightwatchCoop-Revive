@@ -22,7 +22,7 @@ weapon classes, the wipe decision; unit test `party-revive-rules-test`, `tests/t
 | env `BB_PARTY_DOWN_REVIVE_HOOK=0` | the IsNoDead filter is never installed (a test aid) |
 | env `BB_PARTY_DOWN_REVIVE_LOG=1` | per-event lines (each strike, the grace guard), at most 10 a second |
 | env `BB_PARTY_DOWN_REVIVE_FX=<id>` | the SpEffect glowing on a downed member's copy (default 9026, red; 0 none; 9036 / 9046 other phantom looks); not on the local chr, not during an invasion |
-| env `BB_PARTY_DOWN_REVIVE_TEST=<s>[:<n>]` | a test aid for the co-op scenarios (off unless set): this hunter takes one lethal hit s seconds after n players are alive in the session |
+| env `BB_PARTY_DOWN_REVIVE_TEST=<s>[:<n>[:b]]` | a test aid for the co-op scenarios (off unless set): this hunter takes one lethal hit (once, and not after a real down) s seconds after n players are alive in the session (with `:b`, and a boss bar is up) |
 
 Always logged (`Party: revive:`): the install line (`feature down_revive: installed` / `not installed (...)`), each state
 change (down, revived, death with its reason, load end) and a team swap (`slot N body on team 21 (was T)`).

@@ -863,5 +863,50 @@
         "revive: slot \\d body on team 21"
       ]
     ]
+  },
+  "revive_boss": {
+    "about": "Down and revive in a boss fight: the host goes down in Gascoigne's fog (the test switch's lethal hit 10 s after the boss bar is up, or the boss's own blow if it comes first) (the guest is invincible there, so only the host goes down). The 15 s down timer does not run in a boss fight: the host is still down 40 s or more later, and the down ends only when the guest dies too (a wipe), never by the timer.",
+    "seconds": 420,
+    "env": {
+      "BB_PARTY_PROGRESS_TEST_CLEAR": "12411800,12411802,12411803,12414800,12414801,12414802,12414223,2412,9457,2410"
+    },
+    "host": "host_warp=2412953@8^1",
+    "guest": "guest_obj=2411810@20%m24_01,guest_press=0x4000@2%m24_01!,guest_press=0x4000@2%m24_01!,guest_move=-49.4:-40.8:70.8@4%m24_01,guest_die@75%m24_01~",
+    "host_env": {
+      "BB_PARTY_DOWN_REVIVE": "1",
+      "BB_PARTY_DOWN_REVIVE_TEST": "10:2:b"
+    },
+    "expect": [
+      [
+        "host",
+        "cooperators 0 -> 1"
+      ],
+      [
+        "guest",
+        "travel step \\d+/\\d+: guest_obj"
+      ],
+      [
+        "host",
+        "revive: down: \\d segment"
+      ],
+      [
+        "guest",
+        "travel step \\d+/\\d+: guest_die"
+      ],
+      [
+        "host",
+        "revive: down ended in death \\(wipe\\)"
+      ]
+    ],
+    "forbid": [
+      [
+        "host",
+        "down ended in death \\(timer\\)"
+      ],
+      [
+        "guest",
+        "down ended in death \\(timer\\)"
+      ]
+    ]
   }
 }
