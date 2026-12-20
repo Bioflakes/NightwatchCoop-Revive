@@ -56,7 +56,7 @@ LEVELS = {
 }
 RELEASE_SCENARIOS = ['join', 'bossregion', 'core', 'deaths', 'boss', 'guestrest', 'loadgap', 'invade',
                      'relay', 'relaykill', 'unreachable',
-                     'revive_timer', 'revive_strikes', 'revive_wipe', 'revive_off']
+                     'revive_timer', 'revive_strikes', 'revive_wipe', 'revive_off', 'revive_boss']
 # The Python tests of tools/ (the generator's own tests are the generator layer).
 TOOLS_TESTS = ['tools/test_area_check.py', 'tools/test_catalog_intake.py', 'tools/merger/tests']
 # Touched path -> layers; the first matching rule wins (a party-only change needs the co-op rows, not the solo
