@@ -1827,6 +1827,8 @@
   "Remove multiplayer barriers": "マルチプレイの障壁を除去",
   "Guest respawn": "ゲストの復活",
   "Refill guest supplies": "ゲストの消耗品を補充",
+  "Down and revive": "ダウンと蘇生",
+  "A killing blow puts a hunter down instead of killing them. Teammates strike the downed hunter to revive them. Nobody left standing: the party wipes to the lamp.": "致命傷を受けた狩人は死なずにダウンします。仲間がダウンした狩人を攻撃すると蘇生できます。全員が倒れると、パーティは灯りまで戻されます。",
   "Stay in Chalice Dungeons": "聖杯ダンジョンに留まる",
   "Guests can use Hunter's Mark": "ゲストが狩人の徴を使用できる",
   "Full Blood Echo rewards": "血の遺志を全額獲得",

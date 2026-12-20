@@ -78,6 +78,7 @@ void runtime_logdrain_flush(unsigned) {}
 uint32_t runtime_pad_last_buttons(void) { return 0; }
 void runtime_pad_revive_mask(uint32_t) {}
 uint32_t runtime_pad_raw_buttons(void) { return 0; }
+const char* runtime_pad_circle_key(void) { return ""; }
 void runtime_pad_revive_hold_move(int) {}
 double runtime_pad_confirm_press_age(void) { return 1e9; }
 int runtime_guest_mutex_acquire(void**, uint64_t, uint64_t* waited_us) { if (waited_us) *waited_us = 0; return 3; }  // no guest mutexes here

@@ -19,7 +19,7 @@
 
 namespace coop::revive {
 
-// The spec's numbers, verbatim.
+// The numbers (engine/docs/party/down_revive.md).
 inline constexpr int kSegmentHp[3] = {40, 45, 80};    // revive HP per segment, by segment count
 inline constexpr int kRefillPerSec[3] = {2, 9, 40};   // refill per second, by segment count
 inline constexpr int kTimerMs = 15000;                // the down timer (outside boss fights)
@@ -32,6 +32,8 @@ inline constexpr int kStateResendMs = 250;            // a downed hunter's state
 inline constexpr int kStaleMs = 3000;                 // a member's state older than this is stale
 inline constexpr std::int64_t kWipeKillWaitMs = 3000; // the host's wipe kill waits at most this long
 inline constexpr int kMaxSlots = 8;                   // party slots a peer's message may name (0..7)
+inline constexpr int kMaxHitPerSecond = 100;          // what one sender may add to one target a second (two charged colossal swings)
+inline constexpr int kReconnectGraceMs = 5000;        // a member whose link is down this long still counts as standing
 inline constexpr int kMaxHitAmount = 50;              // the most one hit can do: colossal 25, charged x2
 inline constexpr int kMaxTotal = 240;                 // the largest ring: 3 segments of 80
 
@@ -122,7 +124,8 @@ inline DownState BeginDown(int penalty, std::int64_t now_ms) {
 }
 
 /// The attack a hit belongs to, from the last R2 release: a heavy swing lands after the button is let go. A release
-/// within 1200 ms of the hit counts (held 600 ms or more: a charged swing); none recent: a normal attack.
+/// within 1200 ms of the hit counts (held 600 ms or more: a charged swing); none recent: a normal attack. A heuristic: a
+/// light swing within 1200 ms of an unrelated R2 release counts as heavy (a known limit, down_revive.md).
 /// `last_release` 0 = no release seen.
 inline Attack AttackFromR2(std::int64_t now_ms, std::int64_t last_release, int hold_ms) {
     if (last_release <= 0 || now_ms - last_release > 1200) return Attack::Normal;
@@ -270,6 +273,24 @@ inline bool Wiped(const std::vector<MemberView>& others) {
 /// kWipeKillWaitMs (a guest whose vitals are stale).
 inline bool HostWipeKillNow(int others, int others_dead, std::int64_t waited_ms) {
     return others_dead >= others || waited_ms >= kWipeKillWaitMs;
+}
+
+/// What one sender may add to one target's ring: at most kMaxHitPerSecond revive HP in any second (a window that starts
+/// with its first hit). False: this hit is dropped.
+struct HitBudget {
+    std::int64_t since_ms = 0;
+    int sum = 0;
+};
+inline bool HitBudgetAllows(HitBudget& b, int amount, std::int64_t now_ms) {
+    if (now_ms - b.since_ms >= 1000) b = HitBudget{now_ms, 0};
+    if (b.sum + amount > kMaxHitPerSecond) return false;
+    b.sum += amount;
+    return true;
+}
+
+/// A member whose link is down since `gone_ms` (0: not down) still counts as standing for kReconnectGraceMs.
+inline bool StandingWhileAway(std::int64_t gone_ms, std::int64_t now_ms) {
+    return gone_ms > 0 && now_ms - gone_ms < kReconnectGraceMs;
 }
 
 enum class DownEnd : int { None, GiveUp, Timer, Wipe, RuleOff, Load, Revived };

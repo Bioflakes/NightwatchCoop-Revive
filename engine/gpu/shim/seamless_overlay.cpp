@@ -17,6 +17,8 @@
 #include "party/seamless_rules.h"
 #include "video_core/renderer_vulkan/ui_composition.h"
 #include "imgui.h"
+#include "input/bindings.h"
+#include <SDL3/SDL.h>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -25,6 +27,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+extern "C" const char* runtime_pad_circle_key(void);  // src/runtime_pad.c
 namespace SeamlessOverlay {
 namespace {
 float base_scale = 1.0f;
@@ -492,15 +495,32 @@ void PartyHud() {
             const ImVec2 center(rdisplay.x * 0.5f, rdisplay.y * 0.72f);
             draw_ring(center, 40.0f, own_fill, own_timer, own_on);
             // The button as the player's prompt setting names it (button_prompts: auto / keyboard / controller; the
-            // keyboard default for the game's Circle is Left Shift).
+            // keyboard default for the game's Circle is Space with the PC controls).
             const int prompts = BbSettings::Get().button_prompts.load();
+            static std::string key_text;  // the key bound to Circle, by its name; without the name the general wording
+            const auto key_hint = [&](const char* with_key, const char* without) {
+                // With the PC controls the keyboard's Circle is the Dodge / Sprint action (its key, as the other prompts name it);
+                // without them the pad layer's own Circle key.
+                const char* key = "";
+                if (BbSettings::Get().pc_controls) {
+                    if (const int code = host_binding_key(kBindRoll)) key = SDL_GetScancodeName(static_cast<SDL_Scancode>(code));
+                } else {
+                    key = runtime_pad_circle_key();
+                }
+                if (!key || !key[0]) return without;
+                key_text = with_key;
+                const size_t at = key_text.find("%s");
+                if (at != std::string::npos) key_text.replace(at, 2, key);
+                return key_text.c_str();
+            };
             const char* hint =
                 prompts == BbSettings::PromptsKeyboard
-                    ? BbSettings::MenuText("Hold Left Shift to give up", "Удерживайте Left Shift, чтобы сдаться")
+                    ? key_hint(BbSettings::MenuText("Hold %s to give up", "Удерживайте %s, чтобы сдаться"),
+                               BbSettings::MenuText("Hold your Circle key to give up", "Удерживайте клавишу «Круг», чтобы сдаться"))
                 : prompts == BbSettings::PromptsController
                     ? BbSettings::MenuText("Hold Circle (B) to give up", "Удерживайте «Круг» (B), чтобы сдаться")
-                    : BbSettings::MenuText("Hold Circle (B) or Left Shift to give up",
-                                           "Удерживайте «Круг» (B) или Left Shift, чтобы сдаться");
+                    : key_hint(BbSettings::MenuText("Hold Circle (B) or %s to give up", "Удерживайте «Круг» (B) или %s, чтобы сдаться"),
+                               BbSettings::MenuText("Hold Circle (B) to give up", "Удерживайте «Круг» (B), чтобы сдаться"));
             const ImVec2 ts = ImGui::CalcTextSize(hint);
             rbg->AddText(ImVec2(center.x - ts.x * 0.5f, center.y + 40.0f * 1.17f + 12.0f), IM_COL32(220, 210, 190, 230), hint);
         }

@@ -22,7 +22,7 @@ weapon classes, the wipe decision; unit test `party-revive-rules-test`, `tests/t
 | env `BB_PARTY_DOWN_REVIVE_HOOK=0` | the IsNoDead filter is never installed (a test aid) |
 | env `BB_PARTY_DOWN_REVIVE_LOG=1` | per-event lines (each strike, the grace guard), at most 10 a second |
 | env `BB_PARTY_DOWN_REVIVE_FX=<id>` | the SpEffect glowing on a downed member's copy (default 9026, red; 0 none; 9036 / 9046 other phantom looks); not on the local chr, not during an invasion |
-| env `BB_PARTY_DOWN_REVIVE_TEST=<s>[:<n>[:b]]` | a test aid for the co-op scenarios (off unless set): this hunter takes one lethal hit (once, and not after a real down) s seconds after n players are alive in the session (with `:b`, and a boss bar is up) |
+| env `BB_PARTY_DOWN_REVIVE_TEST=<s>[:<n>[:b]]` | a test aid for the co-op scenarios (off unless set, and only with `BB_HEADLESS=1`): this hunter takes one lethal hit (once, and not after a real down) s seconds after n players are alive in the session (with `:b`, and a boss bar is up) |
 
 Always logged (`Party: revive:`): the install line (`feature down_revive: installed` / `not installed (...)`), each state
 change (down, revived, death with its reason, load end) and a team swap (`slot N body on team 21 (was T)`).
@@ -132,6 +132,13 @@ Events (reliable, `post_event`): `revive_state` (a downed hunter's state, 4 Hz; 
 ## Not done / limits
 
 - Not built: an edge marker for off-screen downed teammates.
+- The attack kind (heavy or charged R2) is read from the last R2 release within 1.2 s, not from the swing itself: an
+  unrelated release just before a light hit can make it count as heavy.
+- A strike within 300 ms of an L2 press counts by the left-hand weapon, also when the swing was a right-hand one.
+- A teammate whose link drops, or who leaves on purpose, still counts as standing for 5 s before the wipe rule
+  stops counting them.
+- A modified client can still revive a teammate at up to 100 revive HP a second (the host's per-sender budget); the
+  amount is not checked against what the sender struck.
 - No level loss when the timer runs out (Bloodborne has none; a normal death drops echoes).
 - Nothing to configure beyond on / off (the numbers above are constants).
 - Parties that mix builds with and without this feature are not supported (Nightwatch already requires one release).

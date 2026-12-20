@@ -173,6 +173,7 @@ void RegisterStrike(int target, u64 local) {
     if (at - prev < 250 || !last[target].compare_exchange_strong(prev, at)) return;
     const i64 now = at;
     WeaponClass wc;
+    // A heuristic (down_revive.md, limits): an L2 press within 300 ms makes it a left-hand strike, also for a right-hand swing just after.
     if (now - g_l2_last.load() <= 300) {  // L2 held: the left hand (a firearm; the torch and the shield count Light)
         wc = ClassForCategory(HandCategory(local, true));
         if (wc != WeaponClass::Gun) wc = WeaponClass::Light;
@@ -283,8 +284,8 @@ BB_COOP_SYSV u64 HitGateWrap(u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
 
 // ---- Hits land, enemies look away (main thread) ----
 // A downed member's copy here takes team 21 (hits land on it as on a hostile, so strikes register with friendly fire
-// off); every enemy this game runs lets go of the downed hunters and goes for a standing one. Offsets as in the plan
-// (Yharnam Together's ForgetDownedTargets); every read and write is a safe access, a wrong layout only does nothing.
+// off); every enemy this game runs lets go of the downed hunters and goes for a standing one. Offsets as in
+// Yharnam Together's ForgetDownedTargets; every read and write is a safe access, a wrong layout only does nothing.
 constexpr u64 kChrTeam = 0x88;
 constexpr u32 kDownedTeam = 21;
 constexpr u64 kEnemyTargetingVt = 0x0531B9F0, kBaseTargetingVt = 0x05366280;
@@ -626,8 +627,26 @@ std::vector<MemberView> OthersView(party::PartyLink* link, const Tk& t, bool hos
     party::MemberVitals vit[party::kMaxVitals];
     const int nv = link->vitals(vit, party::kMaxVitals);
     const int local = link->local_slot();
+    static std::array<i64, kMaxSlots> gone_since{};  // when a member's link was first seen down (0: connected)
+    const i64 now_ms = party::hud::NowMs();
+    static i64 last_call = 0;  // this runs only while down: a gap since the last call means the times kept are from an earlier down
+    if (now_ms - last_call > 2000) gone_since.fill(0);
+    last_call = now_ms;
+    bool listed[kMaxSlots] = {};
     for (const party::RosterEntry& r : link->roster()) {
-        if (r.slot == local || !r.connected) continue;
+        if (r.slot == local) continue;
+        const bool tracked = r.slot >= 0 && r.slot < kMaxSlots;
+        if (tracked) listed[r.slot] = true;
+        if (!r.connected) {  // a link that is reconnecting is no death: standing for a few seconds
+            if (tracked && !gone_since[r.slot]) gone_since[r.slot] = now_ms;
+            if (tracked && StandingWhileAway(gone_since[r.slot], now_ms) && !(host && link->is_invader(r.slot))) {
+                MemberView away;
+                away.loading = true;
+                out.push_back(away);
+            }
+            continue;
+        }
+        if (tracked) gone_since[r.slot] = 0;
         if (host && link->is_invader(r.slot)) continue;
         MemberView m;
         for (int i = 0; i < nv; ++i) {
@@ -643,6 +662,8 @@ std::vector<MemberView> OthersView(party::PartyLink* link, const Tk& t, bool hos
         if (lenient && !m.fresh) m.loading = true;  // no fresh vitals yet (just joined, a hitch): standing, for a few seconds
         out.push_back(m);
     }
+    for (int i = 0; i < kMaxSlots; ++i)
+        if (!listed[i]) gone_since[i] = 0;  // a slot the roster dropped: its next return starts fresh
     return out;
 }
 
@@ -715,6 +736,10 @@ void TakeEvents(Tk& t, party::PartyLink* link, bool host, i64 now) {
         if (e.name == kHitEvent) {  // a teammate's strike on a downed hunter: ours, or the host passes it on
             HitMsg h;
             if (!FromJson(e.body, &h)) continue;
+            static std::array<std::array<HitBudget, kMaxSlots>, kMaxSlots> budget{};  // sender x target, host only
+            if (host && e.slot >= 0 && e.slot < kMaxSlots &&  // more than two charged colossal swings a second is no swinging
+                !HitBudgetAllows(budget[e.slot][h.target], h.amount, now))
+                continue;
             if (h.target == local) {
                 if (!t.have_down) continue;
                 if (ApplyHit(t.d, h.amount, now) == Outcome::Revived) t.revive_pending = true;
@@ -954,7 +979,7 @@ void Tick(const GameSnapshot& s, party::PartyLink* link, bool host) {
     if (g_lamp_rest.exchange(false) || (in_world && InHuntersDream(s.map_id))) t.penalty.Rest();
     if (in_world && !t.have_down && !g_down.load() && hp > 0) t.penalty.Tick(now);
 
-    // BB_PARTY_DOWN_REVIVE_TEST=<s>[:<n>[:b]]: for the co-op scenarios, this hunter takes one lethal hit s seconds after n
+    // BB_PARTY_DOWN_REVIVE_TEST=<s>[:<n>[:b]] (only with BB_HEADLESS=1): for the co-op scenarios, this hunter takes one lethal hit s seconds after n
     // players (this one included; default 1) are alive in the session: HP 0, then the game's IsNoDead question as a hit
     // damage check asks it (the test director's kills never reach IsNoDead). With the rule on the hunter goes down; off,
     // the game's own death follows.
@@ -962,7 +987,8 @@ void Tick(const GameSnapshot& s, party::PartyLink* link, bool host) {
     static char test_boss = 0;  // "<s>:<n>:b": the clock starts once a boss bar is up
     static const bool testing = [] {
         const char* v = std::getenv("BB_PARTY_DOWN_REVIVE_TEST");
-        return v && std::sscanf(v, "%d:%d:%c", &test_s, &test_n, &test_boss) >= 1 && test_s > 0;
+        const char* headless = std::getenv("BB_HEADLESS");  // the QA runs set it; a stray variable in a played session does nothing
+        return headless && headless[0] == '1' && v && std::sscanf(v, "%d:%d:%c", &test_s, &test_n, &test_boss) >= 1 && test_s > 0;
     }();
     static i64 test_at = 0;
     if (testing && t.have_down) test_at = -1;  // a real down came first: the aid has done its job
@@ -1022,7 +1048,7 @@ void Tick(const GameSnapshot& s, party::PartyLink* link, bool host) {
         }
         const int held_ms = t.circle_since ? static_cast<int>(now - t.circle_since) : 0;
         const std::vector<MemberView> others = OthersView(link, t, host, now - t.down_since < 5000);
-        DownEnd end = NextEnd(outcome, rule, !in_world || !session, (session || !in_world) && Wiped(others), held_ms);  // a lost session ends the down quietly, as a load does
+        DownEnd end = NextEnd(outcome, rule, !in_world || !session, (session || !in_world) && !others.empty() && Wiped(others), held_ms);  // a lost session ends the down quietly, as a load does; no member listed (a link reconnecting) is no wipe
         if (died && end != DownEnd::Load) end = DownEnd::Timer;  // already dead: end the down as a death, nothing left to kill
 
         if (end == DownEnd::Wipe && host) {  // one load for everyone: wait until the guests are counted dead

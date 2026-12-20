@@ -1827,6 +1827,8 @@
   "Remove multiplayer barriers": "Прибрати багатокористувацькі бар'єри",
   "Guest respawn": "Відродження гостя",
   "Refill guest supplies": "Поповнювати запаси гостя",
+  "Down and revive": "Поранення та підйом",
+  "A killing blow puts a hunter down instead of killing them. Teammates strike the downed hunter to revive them. Nobody left standing: the party wipes to the lamp.": "Смертельний удар поранює мисливця замість смерті. Союзники б'ють пораненого, щоб підняти його. Якщо ніхто не стоїть, група повертається до ліхтаря.",
   "Stay in Chalice Dungeons": "Залишатися в Підземеллях Чаші",
   "Guests can use Hunter's Mark": "Гості можуть використовувати Мітку мисливця",
   "Full Blood Echo rewards": "Повні нагороди за Відлуння крові",

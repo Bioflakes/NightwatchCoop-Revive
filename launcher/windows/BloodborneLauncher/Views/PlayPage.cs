@@ -255,7 +255,7 @@ public sealed partial class PlayPage : LauncherPage
         IniToggles(Section(L.T("Death and revival"), Hosting),
             ("party_guest_respawn", L.T("Guest respawn"), true), ("party_guest_revive_inplace", L.T("Get up without a loading screen"), true),
             ("party_guest_refill", L.T("Refill guest supplies"), true),
-            ("party_down_revive", L.T("Down and revive (Nightreign)"), false));
+            ("party_down_revive", L.T("Down and revive"), false));
 
         IniToggles(Section(L.T("World and story"), Hosting),
             ("party_kill_record", L.T("Enemies stay dead"), true), ("party_open_world", L.T("Remove multiplayer barriers"), true),

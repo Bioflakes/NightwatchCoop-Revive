@@ -818,6 +818,16 @@ static volatile uint32_t revive_mask, raw_sample_buttons;
 static volatile int revive_hold_move;
 void runtime_pad_revive_mask(uint32_t buttons) { __atomic_store_n(&revive_mask,buttons,__ATOMIC_RELAXED); }
 uint32_t runtime_pad_raw_buttons(void) { return __atomic_load_n(&raw_sample_buttons,__ATOMIC_RELAXED); }
+/* The keyboard key bound to Circle (the first one), for the give-up hint: "" until the bindings are loaded. */
+const char *runtime_pad_circle_key(void) {
+    if (!bindings_ready) return "";
+    /* read once each: a rebind rewriting the array meanwhile gives a count or a key of 0 at worst, and so no name */
+    const int count=__atomic_load_n(&bindings[IN_CIRCLE].key_count,__ATOMIC_RELAXED);
+    const int key=(int)__atomic_load_n(&bindings[IN_CIRCLE].keys[0],__ATOMIC_RELAXED);
+    if (count<=0 || key<=0) return "";
+    const char *name=SDL_GetScancodeName((SDL_Scancode)key);
+    return name ? name : "";
+}
 void runtime_pad_revive_hold_move(int on) { __atomic_store_n(&revive_hold_move,on ? 1 : 0,__ATOMIC_RELAXED); }
 /* When Cross or Circle last went down in what the game was handed (monotonic us, 0 = never): a confirm box
  * tells a fresh press from one still held from the window before it (gpu/shim/bbport_hifps.cpp; visy 0.8.0,

@@ -1827,6 +1827,8 @@
   "Remove multiplayer barriers": "멀티플레이 장벽 제거",
   "Guest respawn": "게스트 부활",
   "Refill guest supplies": "게스트 보급품 보충",
+  "Down and revive": "다운 및 소생",
+  "A killing blow puts a hunter down instead of killing them. Teammates strike the downed hunter to revive them. Nobody left standing: the party wipes to the lamp.": "치명타를 받은 사냥꾼은 죽는 대신 쓰러집니다. 동료가 쓰러진 사냥꾼을 타격해 소생시킬 수 있습니다. 서 있는 사람이 없으면 파티는 등불로 되돌아갑니다.",
   "Stay in Chalice Dungeons": "성배 던전에 머물기",
   "Guests can use Hunter's Mark": "게스트의 사냥꾼의 표식 사용 허용",
   "Full Blood Echo rewards": "피의 유지 보상 전액 지급",
