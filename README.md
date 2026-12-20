@@ -35,6 +35,9 @@ host's setting, so everyone needs this same build.
 It never happens during an invasion, when a teammate kills you with friendly fire, or when you fall off
 the world. Those are deaths as usual.
 
+**Works with [Nocturne](https://www.nexusmods.com/bloodborne/mods/747).** Its weapons revive by the kind of
+weapon they handle like; one the game has no class for counts as a medium weapon.
+
 ## Trying this build
 
 Install it like Nightwatch Co-op (see the original README below). You need your own copy of Bloodborne
