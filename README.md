@@ -1,3 +1,49 @@
+> **Unofficial fork.** This is a test build of [Nightwatch Co-op](https://github.com/vladtepes22/NightwatchCoop)
+> by vladtepes22 with one added feature, **Down and Revive**. It is not the official release and is not
+> supported by the Nightwatch team. For the real thing, use the
+> [official releases](https://github.com/vladtepes22/NightwatchCoop/releases). Everything below the
+> Down and Revive section is the original README.
+
+# Down and Revive
+
+When a hunter takes a killing blow, they go **down** instead of dying. Their teammates can strike their
+body to bring them back, the way it works in Elden Ring Nightreign.
+
+**It is off by default, and only the host can turn it on:** *System > Party rules: Rot > Down and revive*
+in the game, or *Play > Rules > Death and revival* in the launcher. Everyone in the party plays with the
+host's setting, so everyone needs this same build.
+
+## What it does
+
+- **You go down, you don't die.** A lethal hit leaves you lying on the ground. You can't attack, use items
+  or move, but you can still look around. Nothing can hit you while you fall or get back up.
+- **A ring shows the revive.** A ring over your body (and on your own screen) shows how much revive is
+  left: crimson segments, grey for the rest, and a thin ring that shrinks as your time runs out.
+- **Teammates revive you by hitting you.** Walk up and strike your downed teammate. Each hit fills the
+  ring; heavier weapons revive faster (light weapons less, great weapons the most, guns the least), and
+  R2 hits count extra. Locking on to a downed teammate works too, which helps you aim.
+- **You get up with half your health**, with a moment of safety while you stand.
+- **You have 15 seconds.** The timer pauses while someone is hitting you, and **it does not run during boss
+  fights**. If it runs out, you die as normal. You can also hold Circle for 2 seconds to give up.
+- **Going down again gets harder.** The first time the ring has one segment, then two, then three. It
+  resets when you rest at a lamp, visit the Hunter's Dream, or die.
+- **Enemies leave you alone** while you are down and go for a hunter who is still standing. Your body
+  glows red so teammates can find it.
+- **If nobody is left standing, it is a wipe**, and the party respawns together in one loading screen.
+
+It never happens during an invasion, when a teammate kills you with friendly fire, or when you fall off
+the world. Those are deaths as usual.
+
+## Trying this build
+
+Install it like Nightwatch Co-op (see the original README below). You need your own copy of Bloodborne
+(update 1.09). The host turns the rule on, then everyone joins as usual.
+
+The technical details (the numbers, what the engine hooks do and how it was tested) are in
+[`engine/docs/party/down_revive.md`](https://github.com/Bioflakes/NightwatchCoop-Revive/blob/feature/down-and-revive/engine/docs/party/down_revive.md).
+
+---
+
 # Nightwatch Co-op
 
 **Play the whole of Bloodborne, Chalice Dungeons included, together with friends on PC.** Seamless co-op
