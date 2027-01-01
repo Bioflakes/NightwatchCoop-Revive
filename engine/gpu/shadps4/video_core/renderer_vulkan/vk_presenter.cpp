@@ -17,9 +17,11 @@
 #include "sdl_window.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/renderdoc.h"
+#include "video_core/renderer_vulkan/vk_fsr_framegen.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 #include "bbport_overlay.h"
 #include "bbport_settings.h"
+#include "hdr_live_rules.h"
 #include "bbport_timeline.h"
 #include "video_core/renderer_vulkan/vk_temporal_upscaler.h"
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
@@ -232,6 +234,12 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
             device.createFence({.flags = vk::FenceCreateFlagBits::eSignaled}));
     }
     frame_gen = std::make_unique<FrameGenerator>(instance, draw_scheduler);
+    // bbport (Lantern a4b92fcc6): AMD FSR Frame Generation chosen but its swapchain not made: the
+    // built-in FSR 3.1 one runs instead, and the menu says why.
+    if (FsrFrameGen::SelectedAtStart() && !BbSettings::Get().fsr_fg_running.load() &&
+        !BbSettings::Get().fsr_fg_problem.load()) {
+        FsrFrameGen::Fallback("AMD's swapchain was not made");
+    }
     rasterizer->GetUpscaler().SetFrameGenerator(frame_gen.get());
     // bbport: DLSS Frame Generation (vk_streamline.h): a slot and a HUD-less frame per
     // presentation frame (images made at their first use).
@@ -1024,13 +1032,20 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     frame->dlss = {};
     frame->dlss.index = dlss_fg->CurrentFrame();
     Frame* dlss_hudless = nullptr;
-    if (gen_job && gen_job->dlss && dlss_fg->Available()) {
+    // bbport (Lantern a4b92fcc6): AMD FSR Frame Generation takes the same inputs as DLSS-G.
+    FsrFrameGen* const fsr_fg =
+        gen_job && gen_job->sdk && swapchain.UsesFsrFrameGen() ? swapchain.GetFsrFrameGen() : nullptr;
+    if (gen_job && gen_job->dlss && (gen_job->sdk ? fsr_fg != nullptr : dlss_fg->Available())) {
         dlss_hudless = &dlss_hudless_frames[frame->id];
         if (dlss_hudless->width != frame->width || dlss_hudless->height != frame->height ||
             dlss_hudless->is_hdr != frame->is_hdr || !dlss_hudless->image) {
             RecreateFrame(dlss_hudless, frame->width, frame->height);
         }
-        dlss_fg->EnsureSlot(frame->id, gen_job->render_width, gen_job->render_height);
+        if (fsr_fg) {
+            fsr_fg->EnsureSlot(frame->id, gen_job->render_width, gen_job->render_height);
+        } else {
+            dlss_fg->EnsureSlot(frame->id, gen_job->render_width, gen_job->render_height);
+        }
         frame->dlss.inputs = true;
         frame->dlss.slot = frame->id;
         frame->dlss.render_width = gen_job->render_width;
@@ -1054,7 +1069,7 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     }
     draw_scheduler.Record([this, frame, image_view, image_size, frame_subresources, stream,
                            fsr_crumb, pp_crumb, fsr = fsr_settings, pp = pp_settings, generated,
-                           gen_job, dlss_hudless, dlss_srgb, dlss = dlss_fg.get(),
+                           gen_job, dlss_hudless, dlss_srgb, dlss = dlss_fg.get(), fsr_fg,
                            fg = frame_gen.get()](vk::CommandBuffer cmdbuf) {
         // Frames of different submissions may be recorded on two threads at once.
         std::scoped_lock lock{passes_mutex};
@@ -1089,8 +1104,13 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
         // bbport: DLSS Frame Generation's inputs for this frame: copies of the captures, and the
         // frame without its UI through the same post process (its capture stays in General).
         if (dlss_hudless) {
-            dlss->RecordInputs(cmdbuf, frame->id, fg->DepthImage(), fg->MotionImage(),
-                               gen_job->render_width, gen_job->render_height);
+            if (fsr_fg) {
+                fsr_fg->RecordInputs(cmdbuf, frame->id, fg->DepthImage(), fg->MotionImage(),
+                                     gen_job->render_width, gen_job->render_height);
+            } else {
+                dlss->RecordInputs(cmdbuf, frame->id, fg->DepthImage(), fg->MotionImage(),
+                                   gen_job->render_width, gen_job->render_height);
+            }
             const auto hudless_barrier = [&](vk::ImageLayout from, vk::ImageLayout to) {
                 const vk::ImageMemoryBarrier2 barrier{
                     .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
@@ -1278,7 +1298,7 @@ Frame* Presenter::TakeGeneratedFrame() {
     return nullptr;
 }
 
-bool Presenter::PresentGenerated(Frame* frame, Frame* generated) {
+bool Presenter::PresentGenerated(Frame* frame, Frame* generated, bool& reached) {
     // Its commands went out with the real frame's submission.
     if (frame->ready_semaphore == draw_scheduler.GetWorkSemaphore()->Handle()) {
         draw_scheduler.WaitSubmitted(frame->ready_tick);
@@ -1288,7 +1308,7 @@ bool Presenter::PresentGenerated(Frame* frame, Frame* generated) {
         frame_gen->ShouldPresentGenerated()) {
         const auto start = FrameGenerator::Clock::now();
         hdr_gain_source = frame; // HDR output: the real frame's gain map (PresentHdr)
-        Present(generated, true, false);
+        reached = Present(generated, true, false);
         hdr_gain_source = nullptr;
         shown = true;
         frame_gen->WaitForRealSlot(start);
@@ -1298,7 +1318,7 @@ bool Presenter::PresentGenerated(Frame* frame, Frame* generated) {
     return shown;
 }
 
-void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame) {
+bool Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame) {
     if (!is_reusing_frame && is_game_frame) {
         BbFrameState::OnPresent();
         // Not with frame generation: a dropped real frame would skip its Streamline present
@@ -1315,7 +1335,7 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
                 free_queue.push(frame);
                 free_cv.notify_one();
                 DebugState.IncFlipFrameNum();
-                return;
+                return false;
             }
             held_frame = frame;
         } else if (held_frame) {
@@ -1329,7 +1349,7 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
     // goes first, the real one half a game frame later.
     const bool real_game_frame = !is_reusing_frame && is_game_frame;
     const auto present_start = FrameGenerator::Clock::now();
-    bool generated_made = false, generated_shown = false;
+    bool generated_made = false, generated_shown = false, generated_reached = false;
     if (real_game_frame) {
         if (swapchain.SetExtraImages(frame_gen->WantsExtraImage() ? 1 : 0) &&
             window.GetWidth() != 0 && window.GetHeight() != 0) {
@@ -1339,12 +1359,13 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
         }
         if (Frame* generated = std::exchange(frame->generated, nullptr)) {
             generated_made = true;
-            generated_shown = PresentGenerated(frame, generated);
+            generated_shown = PresentGenerated(frame, generated, generated_reached);
         }
     }
     const auto note_real = [&] {
         if (real_game_frame && frame_gen->Enabled()) {
-            frame_gen->OnRealPresented(present_start, generated_shown, generated_made);
+            frame_gen->OnRealPresented(present_start, generated_shown, generated_made,
+                                       generated_reached);
         }
     };
 
@@ -1364,22 +1385,38 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
         }
         free_frame();
         if (!is_reusing_frame && is_game_frame) DebugState.IncFlipFrameNum();
-        return;
+        return false;
     }
 
     // bbport: nothing to present to while the window is minimised (a 0x0 surface, issue #31).
     if (window.GetWidth() == 0 || window.GetHeight() == 0) {
         free_frame();
-        return;
+        return false;
     }
     // Recreate the swapchain if the window was resized (or was minimised at the last try).
+    // bbport: or HDR was turned on or off in the menu, live unless a frame generation swapchain
+    // (Streamline's DLSS-G) or Native+'s 16-bit chain holds it for the restart (after Lantern
+    // a4b92fcc6, HdrLive).
+    auto& live = BbSettings::Get();
+    const bool hdr_blocked = live.streamline_loaded.load(std::memory_order_relaxed) || swapchain.UsesFsrFrameGen();
+    live.hdr_live_blocked.store(hdr_blocked, std::memory_order_relaxed);
+    const bool hdr_now = live.hdr.load(std::memory_order_relaxed);
+    const bool hdr_choice =
+        BbHdrLive::Recreate(hdr_now, swapchain.HdrWanted(), hdr_blocked, live.startup_psychov30);
     if (window.GetWidth() != swapchain.GetWidth() || window.GetHeight() != swapchain.GetHeight() ||
-        !swapchain.IsPresentable()) {
+        !swapchain.IsPresentable() || hdr_choice) {
         dlss_fg->BeforeSwapchainChange();
+        if (hdr_choice) {
+            swapchain.FollowHdrChoice(hdr_now);
+            if (const vk::Format hdr_format = swapchain.GetHdrFormat().format;
+                hdr_format != vk::Format::eUndefined && !hdr_pass.IsCreated()) {
+                hdr_pass.Create(instance.GetDevice(), hdr_format);
+            }
+        }
         swapchain.Recreate(window.GetWidth(), window.GetHeight());
         if (!swapchain.IsPresentable()) {
             free_frame();
-            return;
+            return false;
         }
     }
 
@@ -1390,7 +1427,7 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
             // User resizes the window too fast and GPU can't keep up. Skip this frame.
             LOG_WARNING(Render_Vulkan, "Skipping frame!");
             free_frame();
-            return;
+            return false;
         }
     }
 
@@ -1427,6 +1464,11 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
         const vk::Extent2D extent = swapchain.GetExtent();
         SetExpectedGameSize(s32(extent.width), s32(extent.height));
         PresentHdr(cmdbuf, frame, extent, real_game_frame && frame->dlss.inputs);
+        if (swapchain.UsesFsrFrameGen()) {
+            swapchain.GetFsrFrameGen()->RecordPresent(cmdbuf, nullptr, {}, {frame->width, frame->height},
+                                                      swapchain.GetSurfaceFormat().format, extent,
+                                                      {{0, 0}, extent}, BbOverlay::MenuOpen(), true);
+        }
     } else {
         const vk::Extent2D extent = swapchain.GetExtent();
         SetExpectedGameSize(s32(extent.width), s32(extent.height));
@@ -1544,6 +1586,13 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
                                    {frame->width, frame->height}, swapchain_image,
                                    swapchain.GetSurfaceFormat().format, extent, fit);
         }
+        if (swapchain.UsesFsrFrameGen()) {
+            const bool inputs = real_game_frame && frame->dlss.inputs;
+            swapchain.GetFsrFrameGen()->RecordPresent(
+                cmdbuf, inputs ? &frame->dlss : nullptr,
+                inputs ? dlss_hudless_frames[frame->id].image : vk::Image{}, {frame->width, frame->height},
+                swapchain.GetSurfaceFormat().format, extent, fit, BbOverlay::MenuOpen(), false);
+        }
     }
     if (EmulatorSettings.IsVkHostMarkersEnabled()) {
         cmdbuf.endDebugUtilsLabelEXT();
@@ -1572,11 +1621,17 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
         BbLatency::NotePresent(frame->input_read_ns, frame->flip_ns); // BB_LATENCY_LOG (no-op when off)
     }
     bool presented;
-    {
+    if (swapchain.UsesFsrFrameGen()) {
+        // AMD's present takes its own queues (Lantern a4b92fcc6).
+        presented = swapchain.Present();
+    } else {
         std::scoped_lock submit_lock{Scheduler::submit_mutex};
         presented = swapchain.Present();
     }
     dlss_fg->AfterPresent(dlss_info);
+    if (swapchain.UsesFsrFrameGen()) {
+        swapchain.GetFsrFrameGen()->AfterPresent(real_game_frame);
+    }
     // bbport: recreated after the lock: its device wait takes it (Swapchain::WaitIdle).
     if (!presented) {
         dlss_fg->BeforeSwapchainChange();
@@ -1588,6 +1643,7 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
         DebugState.IncFlipFrameNum();
     }
     note_real();
+    return presented;
 }
 
 Frame* Presenter::GetRenderFrame() {

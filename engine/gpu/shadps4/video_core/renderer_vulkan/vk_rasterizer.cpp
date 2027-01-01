@@ -16,6 +16,7 @@
 #include <xxhash.h>
 #include "video_core/renderer_vulkan/ui_composition.h"
 #include "video_core/renderer_vulkan/ui_smooth.h"
+#include "video_core/renderer_vulkan/particle_mask.h"
 #include "bbport_timeline.h"
 #include "bbport_sections.h"
 #include "bbport_settings.h"
@@ -24,6 +25,7 @@
 #include "bbport_tex_prereg.h"
 #include "bbport_buf_prereg.h"
 #include "bbport_ce_stats.h"
+#include "bbport_csm_clear.h"
 #include "bbport_toggles.h"
 #include "bbport_write_log.h"
 #include "bbport_free_check.h"
@@ -103,6 +105,10 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
                                                      *scene_targets, *camera_motion, *rt_shadow);
     point_shadow = std::make_unique<PointShadow>(instance, scheduler, texture_cache, runtime,
                                                  *scene_targets, *camera_motion, *rt_shadow);
+    // The game's reflections, with or without Improved reflections (ssr_jitter.h). BB_SSR_JITTER=0: off.
+    if (const char* env = std::getenv("BB_SSR_JITTER"); !(env && env[0] == '0')) {
+        ssr_match_jitter = BbSettings::Get().startup_effects[BbSettings::EffectSsr];
+    }
     // Improved reflections (restart to change): with the row off at start it does not exist, so
     // nothing is built or allocated (its images and pipelines are made at its first SSR pass).
     if (BbSettings::Get().startup_effects[BbSettings::EffectModernSsr]) {
@@ -694,6 +700,13 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
             color.info.size.width == depth.info.size.width &&
             color.info.size.height == depth.info.size.height) {
             upscaler->OnSceneColor(cb_descs[0].first);
+            if (ParticleMask::Begins(regs.stage_enable.gs_en,
+                                     regs.primitive_type == AmdGpu::PrimitiveType::PatchPrimitive,
+                                     regs.blend_control[0].enable &&
+                                         !regs.color_buffers[0].info.blend_bypass,
+                                     regs.depth_control.depth_write_enable)) {
+                upscaler->OnParticleDraw();
+            }
             // Blended geometry without depth writes (not full-screen passes): transparents and
             // effects start. Blended layers writing depth (decals, wet/blood ground) are
             // surfaces and stay in the history.
@@ -1964,7 +1977,7 @@ bool Rasterizer::FilterDrawPasses() const {
 }
 
 void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* prepared) {
-    if (BbHeadless::On()) return;
+    if (BbHeadless::SkipsDraws()) return;
     RENDERER_TRACE;
     BbSections::ScopeA draw_scope{BbSections::ADraw};
     if (BbSections::Enabled()) {
@@ -2365,6 +2378,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             push_data.bb_hdr[2] = HdrChannel::ChainProbe();
         }
     }
+    if (ssr_match_jitter) {
+        SsrMatchJitter(pipeline); // before EffectsBeforeBind, which hands the constants to the full-size trace
+    }
     // Improved reflections (ssr_temporal) always: its patched composite reads the reflection strength
     // from the push constants, also when effects_wanted is never decided (camera motion off).
     if (effects_wanted || ssr_temporal) {
@@ -2397,6 +2413,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     if (upscaler->Enabled() && db_desc.first && db_desc.first == camera_motion->Depth() &&
         (!small_draw || sprite)) {
         draw_jitter = upscaler->Jitter();
+    }
+    if (ssr_match_jitter) {
+        SsrNoteDraw(regs);
     }
     UpdateDynamicState(pipeline, is_indexed);
     MarkPass(pipeline, state);
@@ -2558,7 +2577,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
 void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u32 stride,
                               u32 max_count, VAddr count_address, u16 vertex_sgpr_offset,
                               u16 instance_sgpr_offset) {
-    if (BbHeadless::On()) return;
+    if (BbHeadless::SkipsDraws()) return;
     RENDERER_TRACE;
     if (occlusion) {
         occlusion->NoteIssued();
@@ -5590,6 +5609,13 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         const auto& col_buf = regs.color_buffers[cb];
         const bool is_clear = texture_cache.IsMetaCleared(col_buf.CmaskAddress(), slice);
         texture_cache.TouchMeta(col_buf.CmaskAddress(), slice, false);
+        if (image->remade_watch != 0) [[unlikely]] { // bbport (gc_superseded.h)
+            using VideoCore::GcSuperseded::FirstUse;
+            VideoCore::NoteRemadeUse(*image, is_clear ? FirstUse::Clear
+                                             : regs.blend_control[cb].enable
+                                                 ? FirstUse::LoadBlended
+                                                 : FirstUse::LoadDrawn);
+        }
 
         if (reduced) {
             // The native image is resolved lazily when a shader/copy actually reads it.
@@ -5630,6 +5656,11 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
             const auto target = scene_targets->Attachment(image_id, desc.view_info);
             attachment.image_view = target.view;
             attachment.image_layout = target.layout;
+            // bbport (gc_superseded.h): drawn into the proxy, the native image is not transitioned.
+            if (VideoCore::GcSuperseded::WritesAll(nullptr, image->info.resources.levels,
+                                                   image->info.resources.layers)) {
+                image->tick_written = scheduler.CurrentTick();
+            }
         }
         image->usage.render_target = 1u;
         if (cb == 0 && upscaler->Enabled()) {
@@ -5658,6 +5689,9 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
              regs.depth_control.depth_write_enable) ||
             texture_cache.IsMetaCleared(htile_address, slice);
         const bool is_stencil_clear = regs.depth_render_control.stencil_clear_enable;
+        if (csm_atlas_uid != 0 && is_depth_clear && image.image_uid == csm_atlas_uid) [[unlikely]] {
+            BbCsm::Shared().whole.fetch_add(1, std::memory_order_relaxed);
+        }
         texture_cache.TouchMeta(htile_address, slice, false);
         ASSERT(desc.view_info.range.extent.levels == 1 && !image.binding.needs_rebind);
 
@@ -5839,6 +5873,43 @@ void Rasterizer::Resolve() {
     runtime.ResolveImage(&mrt0_image, &mrt1_image, mrt0_desc.view_info.range,
                          mrt1_desc.view_info.range);
     ScopeMarkerEnd();
+}
+
+void Rasterizer::ClearDepthRect(const BbCsm::ClearRect& rect) {
+    if (BbHeadless::SkipsDraws()) return; // no draw makes the atlas
+    auto& status = BbCsm::Shared();
+    const auto image_id = texture_cache.FindDepthImageAt(rect.depth, rect.atlas_w, rect.atlas_h);
+    if (!image_id) {
+        // The first draw makes it, cleared whole; a cascade kept from before is gone.
+        csm_atlas_uid = 0;
+        status.lost.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    auto& image = texture_cache.GetImage(image_id);
+    if (image.info.num_samples != 1 || image.info.resources.layers != 1 ||
+        image.info.resources.levels != 1) {
+        status.bad.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    // A whole clear still waiting for its draw comes first. Expected once per image (the frames before the
+    // first rectangle, or a new image); later it means someone else clears the atlas.
+    const bool whole = texture_cache.IsMetaCleared(rect.htile, 0);
+    if (image.image_uid != csm_atlas_uid) {
+        csm_atlas_uid = image.image_uid;
+        status.lost.fetch_add(1, std::memory_order_relaxed);
+    } else if (whole) {
+        status.whole.fetch_add(1, std::memory_order_relaxed);
+    }
+    texture_cache.TouchMeta(rect.htile, 0, false);
+    const vk::Rect2D area =
+        whole ? vk::Rect2D{{0, 0}, {rect.atlas_w, rect.atlas_h}}
+              : vk::Rect2D{{s32(rect.x), s32(rect.y)}, {u32(rect.w), u32(rect.h)}};
+    VideoCore::ImageViewInfo view_info;
+    view_info.format = image.info.pixel_format;
+    view_info.is_storage = true; // as a depth target written to (ImageViewInfo of a DepthBuffer)
+    runtime.ClearDepthRect(&image, *image.FindView(view_info, false).image_view, area, rect.value);
+    status.cleared.fetch_add(1, std::memory_order_relaxed);
+    scheduler.KickRecording();
 }
 
 void Rasterizer::DepthStencilCopy(bool is_depth, bool is_stencil) {

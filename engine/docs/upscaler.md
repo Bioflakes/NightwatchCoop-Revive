@@ -28,16 +28,20 @@ the launcher's "FSR 4 from the AMD driver" card are gone).
 `amd_fidelityfx_upscaler_vk.dll` (4.1.2.4555), unchanged from the SDK's `Kits/FidelityFX/signedbin`
 at tag v2.4.0, signed by AMD; `SOURCE.txt` records the commit and hashes. `BB_FSR_SDK_DIR`
 overrides the folder (`bb-start` sets it to `enginesr_sdk`); `BB_FSR_SDK=0` hides the files. The
-frame generation DLL of the SDK is not shipped (frame generation stays the built-in FSR 3.1 one and
-DLSS FG).
+SDK's frame generation DLL `amd_fidelityfx_framegeneration_vk.dll` (4.0.2.4555, same tag, signed
+by AMD) ships beside them for the SDK's frame generation (`vk_fsr_framegen.cpp`, from Lantern
+a4b92fcc6). The menus have one FSR frame generation entry (`frame_gen=fsr3`): it runs the SDK's on a
+Radeon RX 9000 with Windows 11 (FSR 4 frame generation; `FsrFgRules::SdkAtStart`) and the built-in
+FSR 3.1 one elsewhere, where the SDK's would be FSR 3.1 too. `frame_gen=fsr`, set in bbport.ini by
+hand, runs the SDK's on any GPU. Anti-Lag 2 is not taken.
 
 **License.** The DLLs come under AMD's binary redistribution license
 (`fsr_sdk/LICENSE-AMD-FSR-SDK.md`): binary redistribution is allowed, its copyright notice,
 permission notice and disclaimers must ship with them, and reverse engineering, decompilation and
 disassembly are not permitted. The engine loads them at run time as separate programs, as it does
 NVIDIA's DLSS and Streamline, and contains none of their code. The ABI structures in
-`vk_fsr_sdk.cpp` follow the SDK's public MIT headers (`ffx_api.h`, `ffx_api_vk.h`,
-`ffx_upscale.h`).
+`vk_fsr_sdk.cpp` and `vk_fsr_framegen.cpp` follow the SDK's public MIT headers (`ffx_api.h`,
+`ffx_api_vk.h`, `ffx_upscale.h`, `ffx_framegeneration.h`, `ffx_api_framegeneration_vk.h`).
 
 **Integration.** The same inputs as the other frame upscalers (`Fsr4Upscaler::Frame`): HDR scene
 colour RGBA16F, depth D32S8 read through its depth aspect (standard depth, near = 0), motion vectors
@@ -107,6 +111,29 @@ check TAA at 1080p/720p/1440p/4K, TAA ↔ FSR 3, and a missing 2160-tier FSR 4.1
 model in one gameplay process, including output captures and camera movement.
 `out/taa-launcher-validation.log` checks actual GTK controls and saved settings.
 TAA has not yet been tested on the tester's GTX 1060.
+
+## Particle mask: snow, ash and sparks under an upscaler (2026-12-22)
+
+`particle_mask=1` / `BB_PARTICLE_MASK=1`, live in the overlay as "Keep small particles". The default, -1, turns
+it on under TAA and FSR 4. Snow light in Cainhurst against no upscaler: TAA 34 -> 77 %, FSR 4 85 -> 98 %, DLSS
+66 -> 69 % (noise); not measured under FSR 3.1. After bbhost 6b4b168e2, 72944e571 and 824655276.
+
+A flake lands on new pixels every frame. TAA finds the background in the history there, the 3x3 box around the
+flake contains that background too, so nothing is clipped, and the frame weighs 2 % (15 % in fast motion).
+
+1. At the frame's first particle draw (`particle_mask.h`: a geometry shader's draw, or a blended patch draw, into
+   the scene colour) the scene is copied, into the reactive mask's own copy.
+2. Before the post-processing combine pass `particle_mask.comp` marks small spots that gained light since the copy.
+   Fog, haze and light shafts gain light all round a pixel and stay out, as does a fog's edge at a silhouette.
+3. TAA, FSR 4: the give-back pass (`fsr4_reactive.comp`) puts light the output lost at marked pixels back from
+   this frame, after TAA's sharpening and never into the history. FSR 3.1 takes the mask as its reactive mask, DLSS as its
+   bias mask. In native 16-bit HDR only TAA and FSR 3.1 use it, as with `reactive`.
+
+Cost a frame, only while particles are drawn: one scene copy and one mask pass; under TAA and FSR 4 one more pass.
+Nothing with it off or without an upscaler. `reactive=1` under FSR or DLSS wins (its mask covers the particles).
+
+Not covered: particles darker than what is behind them, and spots wider than about four pixels (their middle fills
+the 3x3 box, so TAA keeps it).
 
 ## Startup patch is the default again for outputs other than 1080p (2026-10-02)
 

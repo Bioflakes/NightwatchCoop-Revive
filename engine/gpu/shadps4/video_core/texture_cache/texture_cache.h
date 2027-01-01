@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <array>
 #include <string>
 #include <atomic>
 #include <chrono>
@@ -22,6 +23,7 @@
 #include "common/slot_vector.h"
 #include "shader_recompiler/resource.h"
 #include "video_core/multi_level_page_table.h"
+#include "video_core/renderer_vulkan/front_upload_rule.h"
 #include "video_core/texture_cache/blit_helper.h"
 #include "video_core/texture_cache/gc_evict_rules.h"
 #include "video_core/texture_cache/gc_policy.h"
@@ -178,6 +180,9 @@ public:
     [[nodiscard]] bool WatchesPages(VAddr addr, size_t size) const noexcept {
         return watched_pages.Any(addr, size);
     }
+
+    /// bbport BB_CSM_RATE: the depth image at exactly this address and size, if there is one.
+    [[nodiscard]] ImageId FindDepthImageAt(VAddr address, u32 width, u32 height);
 
     /// Marks an image as dirty if it exists at the provided address.
     void InvalidateMemoryFromGPU(VAddr address, size_t max_size);
@@ -554,11 +559,29 @@ private:
     }
 
     void GarbageCollectImages();
+    /// bbport (gc_superseded.h, BB_GC_SUPERSEDED): what the rule reads of an image; whether the
+    /// GPU has written others over all of it since its last use; the writes a freed image made
+    /// over others, noted on those; the freed ones remembered and met again.
+    [[nodiscard]] GcSuperseded::Target SupersededView(const Image& image) const;
+    [[nodiscard]] bool IsSuperseded(ImageId image_id);
+    void NoteOverwritesOf(ImageId image_id);
+    void RememberSuperseded(const Image& image);
+    void WatchIfRemade(Image& image);
     /// bbport (visy f4dafbcc): the driver refused a new image; frees unused textures (SetImageAllocRelief).
     bool ReliefForImageAlloc(int round);
     void GarbageCollectSamplers();
 
+    /// bbport BB_FRONT_UPLOADS: counts an upload taken ahead or kept in line (by reason), and
+    /// logs the totals (RunGarbageCollector).
+    void NoteFrontUpload(Vulkan::FrontUpload::Refusal refusal);
+    void LogFrontUploads();
+
 private:
+    using FrontCounts =
+        std::array<u64, static_cast<size_t>(Vulkan::FrontUpload::Refusal::Count)>;
+    FrontCounts front_counts{};
+    FrontCounts front_logged{};
+    u32 front_log_frame = 0;
     const Vulkan::Instance& instance;
     Vulkan::Scheduler& scheduler;
     Vulkan::Runtime& runtime;
@@ -621,6 +644,14 @@ private:
     std::deque<GraveImage> image_graveyard;
     std::mutex graveyard_mutex;
     u64 gc_kept_dirty = 0, gc_dropped_dirty = 0; ///< bbport: GPU-written with guest writes (GcEvict)
+    struct SupersededImage {
+        VAddr address = 0;
+        u64 guest_hash = 0; ///< SampleGuest when it was freed
+        u32 size = 0;
+        vk::Format format{};
+    };
+    std::array<SupersededImage, 512> superseded_ring{}; ///< bbport: the last freed by the rule
+    size_t superseded_next = 0;
     u64 gc_recent_kept = 0; ///< bbport: images kept because used in the last frames
     Common::LeastRecentlyUsedCache<ImageId, u64> lru_cache;
     Common::LeastRecentlyUsedCache<u64, u64> sampler_lru_cache;

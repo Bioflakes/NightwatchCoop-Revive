@@ -3,6 +3,7 @@
 #include "input.h"
 #include "menu_pointer.h"
 #include "pad.h"
+#include "pad_actions_rules.h"
 #include <SDL3/SDL.h>
 #include <atomic>
 #include <chrono>
@@ -54,6 +55,10 @@ constexpr BindingInfo kActions[kBindCount] = {
     // Co-op: gathers the party (party_gather.h), as System > Party > Gather the party and the
     // touchpad + L3 on a pad (a guest too while the host lets guests gather). Not a pad press: input.cpp sends it on the press, outside menus.
     {"gather", "Gather the Party", "Co-op: bring the party to you (each is asked first; a guest when the host allows it).", 0, "H", 0},
+    // Lantern 0.9.41: Dodge, Backstep and Sprint each on a key of its own (none by default; pad_actions_rules.h).
+    {"dodge", "Dodge", "A tap of Circle, also while the sprint key is held.", 0, nullptr, 0},
+    {"backstep", "Backstep", "Steps back at once, also while moving or sprinting.", 0, nullptr, 0},
+    {"sprint", "Sprint", "Sprints at once while held, and never dodges.", 0, nullptr, 0},
     // Nightwatch: the shoulder buttons while a menu is open, for a keyboard whose Attack is a mouse button (the
     // pointer's click in menus) or whose world keys sit elsewhere. Unbound by default: the world actions' keys
     // (Transform, Attack, Firearm, Strong Attack) press the same buttons in menus as ever.
@@ -61,6 +66,20 @@ constexpr BindingInfo kActions[kBindCount] = {
     {"menu_r1", "Menu R1", "R1 in menus only: the next tab. Its key may be a world action's key too.", kR1, nullptr, 0},
     {"menu_l2", "Menu L2", "L2 in menus only. Its key may be a world action's key too.", kL2, nullptr, 0},
     {"menu_r2", "Menu R2", "R2 in menus only. Its key may be a world action's key too.", kR2, nullptr, 0},
+    // Nightwatch: a quick item slot or a personal effect on a key of its own (item_keys.cpp), none by default. Not a pad
+    // press: input.cpp hands them over (bbport.ini item_keys_use: a quick item key also uses the item).
+    {"quick_item_1", "Quick Item 1", "Selects quick item slot 1.", 0, nullptr, 0},
+    {"quick_item_2", "Quick Item 2", "Selects quick item slot 2.", 0, nullptr, 0},
+    {"quick_item_3", "Quick Item 3", "Selects quick item slot 3.", 0, nullptr, 0},
+    {"quick_item_4", "Quick Item 4", "Selects quick item slot 4.", 0, nullptr, 0},
+    {"quick_item_5", "Quick Item 5", "Selects quick item slot 5.", 0, nullptr, 0},
+    {"quick_item_6", "Quick Item 6", "Selects quick item slot 6.", 0, nullptr, 0},
+    {"personal_effect_1", "Personal Effect 1", "Uses the item in personal effects slot 1.", 0, nullptr, 0},
+    {"personal_effect_2", "Personal Effect 2", "Uses the item in personal effects slot 2.", 0, nullptr, 0},
+    {"personal_effect_3", "Personal Effect 3", "Uses the item in personal effects slot 3.", 0, nullptr, 0},
+    {"personal_effect_4", "Personal Effect 4", "Uses the item in personal effects slot 4.", 0, nullptr, 0},
+    {"personal_effect_5", "Personal Effect 5", "Uses the item in personal effects slot 5.", 0, nullptr, 0},
+    {"personal_effect_6", "Personal Effect 6", "Uses the item in personal effects slot 6.", 0, nullptr, 0},
     {"debug_menu", "Debug Menu", "Opens and closes the developers' debug menu (the Debug Menu plugin).", 0, "`", 0},
 };
 
@@ -88,9 +107,26 @@ struct Binding {
     Input slot[kSlots];
 };
 
+// The key slot is for a key and the mouse slot for a plain mouse input. Only when the extra slots are full do they
+// take the other kind (the launcher sets five inputs of any kind); such an input is no main key or mouse button.
+bool Fits(int slot, const Input& in) {
+    return slot == kKeySlot ? !in.mouse : slot == kMouseSlot ? in.mouse && !in.modifiers : true;
+}
+
+/// Calls `fn` for each input of `b`, those outside their own kind's slot last: read back in this order, every input
+/// lands in the slot it came from.
+template <typename Fn>
+void InOrder(const Binding& b, Fn fn) {
+    for (int s = 0; s < kSlots; ++s)
+        if (!b.slot[s].None() && Fits(s, b.slot[s])) fn(b.slot[s]);
+    for (const int s : {kMouseSlot, kKeySlot})
+        if (!b.slot[s].None() && !Fits(s, b.slot[s])) fn(b.slot[s]);
+}
+
 std::mutex g_lock;
 Binding g_bindings[kBindCount];
 std::atomic<std::uint64_t> g_serial{1};
+std::atomic<bool> g_dodge_down{false}, g_backstep_down{false}, g_sprint_down{false};
 
 void Changed() { g_serial.fetch_add(1, std::memory_order_relaxed); }
 
@@ -189,7 +225,33 @@ int SlotFor(const Binding& b, const Input& in) {
     for (int s = kFirstExtra; s < kSlots; ++s) {
         if (b.slot[s].None()) return s;
     }
+    for (const int s : {kMouseSlot, kKeySlot}) {
+        if (b.slot[s].None()) return s;
+    }
     return -1;
+}
+
+/// An input captured in the game: it replaces the main one of its kind, or with a modifier on the mouse takes a free
+/// place. The extra inputs (set in the launcher) stay; one that is captured again changes places with the main one.
+void Place(Binding& b, const Input& in) {
+    int to = in.mouse ? kMouseSlot : kKeySlot;
+    for (Input& held : b.slot) {
+        if (held == in) {
+            if (Fits(to, in)) std::swap(held, b.slot[to]);
+            return;
+        }
+    }
+    if (!Fits(to, in)) {
+        // No free extra place: an empty key place, else the last extra one. Never the main mouse button.
+        to = b.slot[kKeySlot].None() ? kKeySlot : kSlots - 1;
+        for (int s = kFirstExtra; s < kSlots; ++s) {
+            if (b.slot[s].None()) {
+                to = s;
+                break;
+            }
+        }
+    }
+    b.slot[to] = in;
 }
 
 std::atomic<std::uint8_t> g_keyboard_modifiers{0};
@@ -308,7 +370,7 @@ void BindKey(int action, int scancode, std::uint8_t modifiers) {
     {
         std::scoped_lock lock(g_lock);
         TakeFromOthers(action, in);
-        g_bindings[action].slot[kKeySlot] = in;
+        Place(g_bindings[action], in);
     }
     EndCapture(action, "rebound");
 }
@@ -319,6 +381,17 @@ const BindingInfo& host_binding_info(int action) { return kActions[Valid(action)
 bool host_binding_menu_only(int action) { return Valid(action) && MenuOnly(action); }
 
 std::uint64_t host_bindings_serial() { return g_serial.load(std::memory_order_relaxed); }
+
+bool host_bindings_use_key(int scancode) {
+    if (scancode <= 0) return false;
+    std::scoped_lock lock(g_lock);
+    for (int a = 0; a < kBindDebugMenu; ++a) {
+        for (const Input& in : g_bindings[a].slot) {
+            if (!in.mouse && in.code == scancode) return true;
+        }
+    }
+    return false;
+}
 
 void host_bindings_load_defaults() {
     {
@@ -374,25 +447,27 @@ std::string host_binding_ini_value(int action) {
         b = g_bindings[action];
     }
     std::string value;
-    for (const Input& in : b.slot) {
-        const std::string text = in.None() ? std::string() : IniText(in);
-        if (text.empty()) continue;
+    InOrder(b, [&](const Input& in) {
+        const std::string text = IniText(in);
+        if (text.empty()) return;
         if (!value.empty()) value += ", ";
         value += text;
-    }
+    });
     return value.empty() ? "none" : value;
 }
 
 int host_binding_key(int action) {
     if (!Valid(action)) return 0;
     std::scoped_lock lock(g_lock);
-    return g_bindings[action].slot[kKeySlot].code;
+    const Input& in = g_bindings[action].slot[kKeySlot];
+    return Fits(kKeySlot, in) ? in.code : 0;
 }
 
 int host_binding_mouse(int action) {
     if (!Valid(action)) return 0;
     std::scoped_lock lock(g_lock);
-    return g_bindings[action].slot[kMouseSlot].code;
+    const Input& in = g_bindings[action].slot[kMouseSlot];
+    return Fits(kMouseSlot, in) ? in.code : 0;
 }
 
 void host_binding_describe(int action, char* out, std::size_t size) {
@@ -404,12 +479,12 @@ void host_binding_describe(int action, char* out, std::size_t size) {
             std::scoped_lock lock(g_lock);
             b = g_bindings[action];
         }
-        for (const Input& in : b.slot) {
-            const std::string one = in.None() ? std::string() : ScreenText(in);
-            if (one.empty()) continue;
+        InOrder(b, [&](const Input& in) {
+            const std::string one = ScreenText(in);
+            if (one.empty()) return;
             if (!text.empty()) text += "  /  ";
             text += one;
-        }
+        });
     }
     std::snprintf(out, size, "%s", text.empty() ? "Unbound" : text.c_str());
 }
@@ -441,8 +516,24 @@ void host_bindings_mouse_held(std::uint32_t inputs, bool held[kBindCount]) {
     g_walk_on_mouse.store(held[kBindWalk], std::memory_order_relaxed);
 }
 
+bool host_bindings_dodge(std::uint64_t now_ms, bool menu, PadState& pad) {
+    static PadActions::State state;
+    return PadActions::Step(state, now_ms, menu, g_dodge_down.exchange(false, std::memory_order_relaxed),
+                            g_backstep_down.exchange(false, std::memory_order_relaxed),
+                            g_sprint_down.exchange(false, std::memory_order_relaxed), pad);
+}
+
+void host_bindings_pad_actions(std::uint8_t actions) {
+    if (actions & PadActions::kDodge) g_dodge_down.store(true, std::memory_order_relaxed);
+    if (actions & PadActions::kBackstep) g_backstep_down.store(true, std::memory_order_relaxed);
+    if (actions & PadActions::kSprint) g_sprint_down.store(true, std::memory_order_relaxed);
+}
+
 void host_bindings_apply(const bool held[kBindCount], bool strong, PadState& pad) {
     const bool menu = menu_pointer_in_menu();
+    if (held[kBindDodge]) g_dodge_down.store(true, std::memory_order_relaxed);
+    if (held[kBindBackstep]) g_backstep_down.store(true, std::memory_order_relaxed);
+    if (held[kBindSprint]) g_sprint_down.store(true, std::memory_order_relaxed);
     for (int a = 0; a < kBindCount; ++a) {
         if (!held[a]) continue;
         if (MenuOnly(a) && !menu) continue;
@@ -534,20 +625,7 @@ bool host_bind_capture_mouse(int input) {
     {
         std::scoped_lock lock(g_lock);
         TakeFromOthers(action, in);
-        Binding& b = g_bindings[action];
-        if (!in.modifiers) {
-            b.slot[kMouseSlot] = in;
-        } else {
-
-            int slot = -1;
-            for (int s = kFirstExtra; s < kSlots && slot < 0; ++s) {
-                if (b.slot[s] == in) slot = s;
-            }
-            for (int s = kFirstExtra; s < kSlots && slot < 0; ++s) {
-                if (b.slot[s].None()) slot = s;
-            }
-            b.slot[slot < 0 ? kSlots - 1 : slot] = in;
-        }
+        Place(g_bindings[action], in);
     }
     EndCapture(action, "rebound");
     return true;

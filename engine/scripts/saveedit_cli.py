@@ -60,12 +60,14 @@ def revision(model):
     return hashlib.sha256(model.orig).hexdigest()
 
 
-def flag_rows(catalogue):
-    """[(id, kind, group, label)] of the flags the editor offers, in display order."""
+def flag_rows(catalogue, model):
+    """[(id, kind, group, label)] of the flags the editor offers for this save, in display order."""
     rows = [(f, "boss", g, label) for f, g, label in flagsdata.bosses(catalogue)]
     rows += [(f, "lamp", g, label) for f, g, label in flagsdata.lamps(catalogue)]
     rows += [(f, "ending", g, label) for f, g, label in flagsdata.endings()]
-    return [(f, kind, group, label.removesuffix(f" [{f}]")) for f, kind, group, label in rows]
+    if model.flag(flagsdata.ENDING_WAITING):  # only ever cleared: the game sets it when an ending has played
+        rows.append((flagsdata.ENDING_WAITING, "ending", "Endings", "Ending waiting at the Doll (clear it to fight the last bosses again)"))
+    return [(f, kind, group, label.removesuffix(f" [{f}]")) for f, kind, group, label in rows if model.flag(f) is not None]
 
 
 def max_level(catalogue, item):
@@ -87,7 +89,14 @@ MOD_CATEGORY = 9  # catalog only: the items the Nocturne mod adds (each row name
 GESTURE_CATEGORY = 10  # catalog only: the game's gestures; one is learned through "gestures", never added as an item
 ADD_CATEGORIES = (0, 1, 4)  # weapons, armour, goods: what "add item" offers (gems and runes are copied: copy_gems)
 ADD_MAX_COUNT = 99
+# The storage box takes 600 (EquipParamGoods.maxRepositoryNum) of the two goods the game refills from it.
+STORED_REFILLS = (900, 1000)  # Quicksilver Bullets, Blood Vials
+STORED_REFILLS_MAX = 600
 LISTED = (0, 1, 2, STORAGE)  # the item lists the editor shows: inventory, the two key lists, the storage box
+
+
+def add_max_count(number, storage):
+    return STORED_REFILLS_MAX if storage and number in STORED_REFILLS else ADD_MAX_COUNT
 
 
 def is_gesture(category, number):
@@ -178,7 +187,7 @@ def gem_view(gem, catalogue):
 
 def describe(model, catalogue, icon_paths=lambda ids: {}):
     flags = [dict(id=f, kind=kind, group=group, label=label, on=all(model.flag(x) for x in flagsdata.flag_group(f, catalogue)))
-             for f, kind, group, label in flag_rows(catalogue) if model.flag(f) is not None]
+             for f, kind, group, label in flag_rows(catalogue, model)]
     table = instances.read(model)
     gems = table.gems if table else {}
     rows = []
@@ -394,11 +403,16 @@ def execute(args, edit=None, running=running_games, catalogues=None):
                 raise ValueError("an effect does not fit this gem")
             instances.set_effects(model, gem, effects)
             done.add(change["handle"])
-    offered = {f for f, *_ in flag_rows(catalogue) if model.flag(f) is not None}
+    offered = {f for f, *_ in flag_rows(catalogue, model)}
     for change in edit.get("flags", []):
         if set(change) - {"id", "on"} or change.get("id") not in offered or not isinstance(change.get("on"), bool):
             raise ValueError("invalid flag edit")
-        for fid in flagsdata.flag_group(change["id"], catalogue):
+        group = flagsdata.flag_group(change["id"], catalogue)
+        if change["id"] == flagsdata.ENDING_WAITING:
+            if change["on"]:
+                raise ValueError("a waiting ending can only be cleared")
+            group += flagsdata.ENDING_WAITING_WITH
+        for fid in group:
             model.set_flag(fid, change["on"])
     repairs = edit.get("repair", [])
     if not isinstance(repairs, list) or set(repairs) - set(REPAIRS):
@@ -431,8 +445,9 @@ def execute(args, edit=None, running=running_games, catalogues=None):
             raise ValueError("add a weapon at +0; raise its level afterwards")
         if category == 4:
             count = change.get("count", 1)
-            if type(count) is not int or not 1 <= count <= ADD_MAX_COUNT:
-                raise ValueError(f"the count is 1 to {ADD_MAX_COUNT}")
+            most = add_max_count(number, section == STORAGE)
+            if type(count) is not int or not 1 <= count <= most:
+                raise ValueError(f"the count is 1 to {most}")
             model.add_goods(number, count, catalogue.goods_sort(number), section)
         else:
             model.add_gear(category, number, catalogue.weapon_slots(number), section)

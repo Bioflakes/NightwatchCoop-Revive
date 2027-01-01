@@ -96,7 +96,7 @@ static void TestPenalty() {
 }
 static void TestFirstDownOneSegment() {
     Penalty p;                                   // a fresh hunter
-    const DownState d = BeginDown(p.value, 0);   // the order Task 5 uses: BeginDown, then Down
+    const DownState d = BeginDown(p.value, 0);   // the order the tick uses: BeginDown, then Down
     p.Down();
     CHECK(d.segments == 1 && d.total == 40 && p.value == 1);
 }
@@ -204,7 +204,27 @@ static void TestTimerWaitsForTheFall() {
     CHECK(Tick(s, 21000, 1000, false) == Outcome::StillDown && s.timer_ms == kTimerMs - 1000);
 }
 
+static void TestHitBudget() {
+    HitBudget b;
+    CHECK(HitBudgetAllows(b, 50, 5000));            // the first hit opens the window
+    CHECK(HitBudgetAllows(b, 50, 5400));            // 100 in the second: the most
+    CHECK(!HitBudgetAllows(b, 5, 5900));            // one more in the same second: dropped
+    CHECK(HitBudgetAllows(b, 50, 6000));            // a second after the window began: a fresh one
+    CHECK(HitBudgetAllows(b, 25, 6100) && HitBudgetAllows(b, 25, 6200));
+    CHECK(!HitBudgetAllows(b, 1, 6300));
+    HitBudget c;                                    // a burst after a stall: four hits of 25 count, the fifth does not
+    int ok = 0;
+    for (int i = 0; i < 5; ++i) ok += HitBudgetAllows(c, 25, 9000) ? 1 : 0;
+    CHECK(ok == 4);
+}
+static void TestStandingWhileAway() {
+    CHECK(!StandingWhileAway(0, 10000));                       // not away
+    CHECK(StandingWhileAway(1000, 1000 + kReconnectGraceMs - 1));
+    CHECK(!StandingWhileAway(1000, 1000 + kReconnectGraceMs)); // the grace is over
+}
 int main() {
+    TestHitBudget();
+    TestStandingWhileAway();
     TestBeginDownSegments();
     TestReviveDamage();
     TestAttackFromR2();

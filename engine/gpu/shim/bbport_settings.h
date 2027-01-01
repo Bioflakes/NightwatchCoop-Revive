@@ -3,7 +3,9 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -29,10 +31,22 @@ inline bool IsFsr4(int upscaler) {
 inline bool IsFrameUpscaler(int upscaler) {
     return IsFsr4(upscaler) || upscaler == UpscalerDlss;
 }
-enum FrameGen : int { FrameGenOff = 0, FrameGenFsr3 = 1, FrameGenDlss = 2, FrameGenCount };
-inline constexpr const char* FrameGenNames[] = {"off", "fsr3", "dlss"};
+/// FrameGenFsr3 is the menus' one FSR entry: the built-in FSR 3.1 frame generation, or AMD's SDK one where that
+/// gives FSR 4 frame generation (decided at the start, FsrFgRules::SdkAtStart). FrameGenFsr: AMD FSR Frame
+/// Generation through the AMD FSR SDK's DLLs on any GPU (vk_fsr_framegen, Lantern a4b92fcc6); bbport.ini only,
+/// no menu entry.
+enum FrameGen : int { FrameGenOff = 0, FrameGenFsr3 = 1, FrameGenDlss = 2, FrameGenFsr = 3, FrameGenCount };
+inline constexpr const char* FrameGenNames[] = {"off", "fsr3", "dlss", "fsr"};
 static_assert(sizeof(FrameGenNames) / sizeof(FrameGenNames[0]) == FrameGenCount);
 inline constexpr int FrameGenFramesMax = 5;
+/// AMD's swapchain and DLSS FG load at start: switching to them, or away from the setting a running AMD one was
+/// started with, needs a restart.
+inline bool FrameGenNeedsRestart(int chosen, int startup, bool fsr_running) {
+    if (fsr_running) {
+        return chosen != startup;
+    }
+    return (chosen == FrameGenFsr || chosen == FrameGenDlss) && chosen != startup;
+}
 /// The frame rate that stays inside a VRR window (the figure NVIDIA and Blur Busters give): refresh - refresh^2/3600
 /// (60 -> 59, 120 -> 116, 144 -> 138, 240 -> 224). 0 when the refresh rate is unknown or below 30.
 inline constexpr unsigned VrrCap(unsigned refresh_hz) {
@@ -455,12 +469,17 @@ struct Values {
     std::atomic<int> party_guest_insight{0};
 
     std::atomic<MenuLanguage> menu_language{MenuLanguage::English};
-    std::atomic<int> upscaler{UpscalerFsr3};
+    std::atomic<int> upscaler{UpscalerOff};  // Nightwatch: off unless chosen (bbport.ini upscaler=)
     std::atomic<int> preset{NativeAA};
     std::atomic<int> frame_gen{FrameGenOff};
     std::atomic<bool> frame_gen_cap{true};
     std::atomic<bool> frame_gen_active{false};
     std::atomic<float> frame_gen_shown_fps{0.0f}, frame_gen_game_fps{0.0f};
+    /// Built-in FSR 3.1 frame generation (Lantern a4b92fcc6): the share of generated frames that reached the
+    /// swapchain, percent (FPS counter; -1 before any), and the flip period while the flip loop is locked to the
+    /// display's vblanks with frame generation on (ns; 0 unlocked): the real frame's slot (vk_frame_generation.cpp).
+    std::atomic<float> frame_gen_reached_pct{-1.0f};
+    std::atomic<long long> frame_gen_locked_period_ns{0};
     std::atomic<int> frame_gen_multiplier{2};
     std::atomic<int> frame_gen_frames{1};
     std::atomic<bool> frame_gen_dynamic{false};
@@ -471,6 +490,10 @@ struct Values {
     /// target_fps (30..239, 0 = uncapped) changes live (the launcher's BB_FPS / BB_FPS_LIMIT set it at
     /// start); max_dt_hz is the step's upper clamp (30: 1/30 s, as the game).
     std::atomic<bool> live_fps{true};
+    /// Smooth menus (bbport_smooth_menus.cpp, idea from BB Vulkan c1b77effd): the game's menus, area titles and banners
+    /// blended between their 30 poses a second, shown up to 1/30 s later. Off by default; on is read at start (ini
+    /// smooth_menus, BB_SMOOTH_MENUS wins), off acts at once.
+    std::atomic<bool> smooth_menus{false};
     std::atomic<int> target_fps{60};
     std::atomic<int> max_dt_hz{30};
     std::atomic<bool> dlss_fg_dynamic_supported{false};
@@ -488,10 +511,22 @@ struct Values {
     std::atomic<bool> streamline_loaded{false}, dlss_fg_supported{false};
     std::atomic<int> dlss_fg_max_frames{0};
     std::atomic<const char*> dlss_fg_problem{nullptr};
+    /// AMD FSR Frame Generation (FrameGenFsr): its swapchain runs; why it could not; the SDK's version text.
+    std::atomic<bool> fsr_fg_running{false};
+    std::atomic<const char*> fsr_fg_problem{nullptr};
+    std::atomic<const char*> fsr_fg_version{nullptr};
     std::atomic<bool> sharpen{true};
     std::atomic<float> sharpness{0.3f};
     std::atomic<bool> jitter{true};
     std::atomic<bool> reactive{false};
+    /// Small particles (snow, ash, sparks) an upscaler averaged away go back into the picture
+    /// (ini particle_mask, BB_PARTICLE_MASK; docs/upscaler.md): 0 off, 1 on, -1 on where it was measured to
+    /// help (TAA, FSR 4). Read it through ParticleMaskOn().
+    std::atomic<int> particle_mask{-1};
+    [[nodiscard]] bool ParticleMaskOn() const {
+        const int v = particle_mask, u = upscaler;
+        return v < 0 ? u == UpscalerTaa || IsFsr4(u) : v != 0;
+    }
     std::atomic<bool> object_motion{true};
     std::atomic<float> reactive_scale{1.0f};
     std::atomic<float> reactive_threshold{0.2f};
@@ -505,6 +540,8 @@ struct Values {
     std::atomic<bool> show_fps_upscaler{true};
     std::atomic<bool> show_fps_cpu{false};
     std::atomic<bool> show_fps_gpu{false};
+    std::atomic<bool> show_fps_vram{false};
+    std::atomic<bool> show_fps_clock{false};
     std::atomic<bool> show_compile_note{true};
     std::atomic<int> fps_position{0};
     std::atomic<float> fps_scale{1.0f};
@@ -534,6 +571,8 @@ struct Values {
     std::atomic<bool> camera_controls{false};
     std::atomic<bool> widescreen{true},pc_controls{true},mouse_camera{true},mouse_menu{true};
     std::atomic<bool> menu_move{false};
+    /// A quick item key (bind.quick_item_1 .., pad.quick_item_1 ..) also uses the item it selects (input/item_keys.cpp).
+    std::atomic<bool> item_keys_use{false};
     std::atomic<bool> mouse_invert_x{false},mouse_invert_y{false},mouse_auto_rotation{false};
     std::atomic<bool> pc_menus{true};
     /// The pause menu's Settings screen (bbport_settings_screen.cpp) instead of the System list with the PC pages;
@@ -650,6 +689,9 @@ struct Values {
     /// Set by the presenter: the frame is sent in HDR10 (the menu shows the HDR section).
     /// Set by the presenter: the all-areas HDR highlights are on (strength and boost apply).
     std::atomic<bool> hdr_highlights{false};
+    /// Set by the presenter: a frame generation swapchain (Streamline's DLSS-G) keeps the HDR
+    /// switch for the restart (hdr_live_rules.h; after Lantern a4b92fcc6).
+    std::atomic<bool> hdr_live_blocked{false};
     // HDR tests (in-game menu, this session only; BB_HDR_DEBUG / BB_HDR_TEST_PATTERN at start).
     enum HdrCompare : int { HdrCompareHdr = 0, HdrCompareSdr = 1, HdrCompareCount };
     std::atomic<int> hdr16_compare{HdrCompareHdr}; ///< Native+: F9 cycles HDR / the game's SDR
@@ -705,6 +747,17 @@ extern const int PartySwitchCount;
 const char* GuestInsightName(int mode);
 
 Values& Get();
+/// The built-in FSR 3.1 frame generation is the one chosen: not AMD's SDK one, which the same menu entry starts on
+/// some cards and which paces its own frames.
+inline bool BuiltInFsr3FrameGen(const Values& v) {
+    return v.frame_gen.load(std::memory_order_relaxed) == FrameGenFsr3 &&
+           !v.fsr_fg_running.load(std::memory_order_relaxed);
+}
+/// bbport.ini menu_key: the key (an SDL scancode name, "Insert" when empty) that opens the in-game menu; Insert
+/// always works too. The text as saved; input/menu_key.h resolves it. The serial changes when the name does.
+[[nodiscard]] std::string MenuKeyName();
+void SetMenuKeyName(std::string_view name);
+[[nodiscard]] std::uint32_t MenuKeySerial();
 inline float HdrPeakNits(const Values& v) {
     const float display = v.hdr_display_peak.load(std::memory_order_relaxed);
     const float peak = v.hdr_peak_auto.load(std::memory_order_relaxed) && display >= HdrPeakMin

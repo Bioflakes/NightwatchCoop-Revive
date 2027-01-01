@@ -159,6 +159,7 @@ namespace BloodborneLauncher.Views
 
             Ws.PortChanged += OnShown;
             SwitchChanged += ShowMode;
+            OnRetire(() => { Ws.PortChanged -= OnShown; SwitchChanged -= ShowMode; _dragScroll.Stop(); });
             // Loaded, not OnShown: the Workshop calls OnShown while it builds this page, and the settings search builds pages it
             // never shows; Loaded comes only once the page is in the window.
             Loaded += (_, _) => Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.ApplicationIdle, NocturneNewsAsync);
@@ -759,17 +760,24 @@ namespace BloodborneLauncher.Views
             SetHint(_mergeStatus, L.T("Merging…"));
             _lines.Inlines.Clear();
             _shown = 0;
+            int conflicts = 0, notMerged = 0;
             string? error;
             try
             {
-                error = await Merger.Merge(S, name, mods, line => AddLine(line));
+                error = await Merger.Merge(S, name, mods, line =>
+                {
+                    if (line.StartsWith("CONFLICT ", StringComparison.Ordinal)) conflicts++;
+                    else if (line.StartsWith("NOT MERGED ", StringComparison.Ordinal)) notMerged++;
+                    AddLine(line);
+                });
             }
             catch (Exception e)
             {
                 error = e.Message; // never takes the launcher down
             }
             _busy = false;
-            var done = L.F($"Merged into {name}. It is in the Mods folder: turn it on in the Mods tab.");
+            var done = L.F($"Merged into {name}. It is in the Mods folder: turn it on in the Mods tab.") + " " +
+                L.F($"Conflicts: {conflicts}. Not merged: {notMerged}.");
             if (error == null)
             {
                 AddLine("");
@@ -785,11 +793,11 @@ namespace BloodborneLauncher.Views
             RefreshMods(); // the new mod joins the list, turned off
         }
 
-        /// <summary>One log line, tinted by its prefix. Past ShownLines the box says so once; the file has the rest.</summary>
+        /// <summary>One log line, tinted by its prefix. Past ShownLines the box says so once and shows only warnings; the file has the rest.</summary>
         private void AddLine(string text)
         {
             if (_shown == ShownLines) _lines.Inlines.Add(new Run("\n…") { FontStyle = FontStyles.Italic });
-            if (_shown++ >= ShownLines) return;
+            if (_shown++ >= ShownLines && !text.StartsWith("WARNING ", StringComparison.Ordinal)) return;
             var run = new Run((_lines.Inlines.Count > 0 ? "\n" : "") + text);
             if (text.StartsWith("CONFLICT ", StringComparison.Ordinal)) run.SetResourceReference(TextElement.ForegroundProperty, "WarningTextBrush");
             else if (text.StartsWith("NOT MERGED ", StringComparison.Ordinal))
@@ -797,7 +805,7 @@ namespace BloodborneLauncher.Views
                 run.SetResourceReference(TextElement.ForegroundProperty, "WarningTextBrush");
                 run.FontStyle = FontStyles.Italic;
             }
-            else if (text.StartsWith("ERROR", StringComparison.Ordinal)) run.SetResourceReference(TextElement.ForegroundProperty, "DangerTextBrush");
+            else if (text.StartsWith("ERROR", StringComparison.Ordinal) || text.StartsWith("WARNING ", StringComparison.Ordinal)) run.SetResourceReference(TextElement.ForegroundProperty, "DangerTextBrush");
             _lines.Inlines.Add(run);
             _log?.ScrollToEnd();
         }

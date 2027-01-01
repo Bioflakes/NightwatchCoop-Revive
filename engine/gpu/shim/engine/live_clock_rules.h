@@ -4,6 +4,8 @@
 // Unit test: ninja -C out/gpu live-clock-test.
 #pragma once
 
+#include "../bbport_env.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -21,9 +23,7 @@ constexpr int LiveCeiling = 240;
 /// Live mode wanted? `live_fps` the setting (BB_LIVE_FPS wins over bbport.ini live_fps, read by the
 /// caller). BB_FPS=30 (the game's own rate) and BB_FPS_PATCH=0 keep it off.
 inline bool LiveWanted(const char* bb_fps, const char* bb_fps_patch, bool live_fps) {
-    auto off = [](const char* v) {
-        return v && (!std::strcmp(v, "0") || !std::strcmp(v, "off") || !std::strcmp(v, "false"));
-    };
+    auto off = [](const char* v) { return bbenv::IsOffWord(v); };
     if (!live_fps) return false;
     if (bb_fps && !std::strcmp(bb_fps, "30")) return false;
     return !off(bb_fps_patch);
@@ -91,13 +91,6 @@ inline float LiveClockStep(LiveClockState& st, float measured, int target_fps, i
     return std::clamp(dt, floor_dt, max_dt);
 }
 
-/// The pacer's frame time target while fast loading holds a loading screen at 30 FPS (loading.cpp): the
-/// live target (1/60, 1/120, 1/240 uncapped) would draw the loading screen 2 to 8 times as often and take
-/// that CPU time from the loading threads.
-inline float LoadingInterval(float interval, bool fast_loading_pace) {
-    return fast_loading_pace ? std::max(interval, Frame30) : interval;
-}
-
 /// Whole 1/30 s steps of game time, however many frames they take (visy 0.8.0, droogie/bbhost 57d2b9f, f24d18f): a
 /// frame closes a step once the time banked reaches three quarters of one, and a step takes a whole 1/30 s from the
 /// bank, so the steps are 30 a game second at any rate and every frame at 30 (the quarter is for the clock's rounding;
@@ -127,14 +120,37 @@ inline float SlopeDecay(float game_decay, float dt) {
     return std::pow(game_decay, dt / Frame30);
 }
 
-/// Cloth above 30 FPS (#37, visy 0.8.2 cloth082 `pow2`, measured with the Noble Dress): the scale on Havok's cloth
-/// constraint stiffness for a step of `dt` seconds, (30 x dt)^power, 1 at 30 FPS and slower. power 2 keeps the skirt's
-/// hem where it is at 30 FPS at every rate; 1 (`lin`) is the older hooks mode's 30 / FPS.
-inline float ClothScale(float dt, float power) {
+/// The attack hitbox velocity (Lantern 0.9.44 beta 1, a4b92fcc6, PerSecond): the game multiplies a hitbox's movement
+/// this frame by the four lanes at 0x4902F10 and 0x4902F70 (read at 0x1860CC3 and 0x1861281) to get its speed a
+/// second: 30 in the game, 60 in the Deltatime patch, so at 120 the speed was half and at 90 two thirds. The lanes take
+/// 1 / the frame's step; a step that is not a number, zero or longer than 1/30 gives the game's 30. At most 1000.
+inline float PerSecond(float dt) {
+    if (!(dt > 0.0f) || !std::isfinite(dt) || dt >= Frame30) return 30.0f;
+    return std::min(1.0f / dt, 1000.0f);
+}
+
+/// The character preview's turn (character creation, the Dream mirror; bbhost f659d6b1d): the game turns the model by
+/// `game_step` each frame the right stick is held. This is the share for a frame of `dt` s: the same turn a second as at
+/// 30 FPS. A step that is not a number, zero or longer than 1/30 keeps the game's.
+inline float PreviewTurn(float game_step, float dt) {
+    if (!(dt > 0.0f) || !std::isfinite(dt) || dt >= Frame30) return game_step;
+    return game_step * (dt / Frame30);
+}
+
+/// The scale on Havok's cloth constraint stiffness for a step of `dt` seconds: the share of 1/60 s, 1 at 60 steps a
+/// second and slower. The game takes two cloth steps a frame at 30 FPS, so its cloth is tuned for 60 a second (the
+/// Live base takes one step a frame). visy's (30 x dt)^2 (#37) was 8 times softer at 120: fast moves tore long coats
+/// apart (Holy Moonlight Sword L2: 6 m across, 3 m at 60 steps). (60 x dt)^2 still did so once uncapped; this one
+/// keeps both that move and the Noble Dress's hem at rest as at 60 steps, at 120 FPS and uncapped.
+inline float ClothScale(float dt) {
     if (!(dt > 0.0f) || !std::isfinite(dt)) return 1.0f;
-    const float frames = dt * 30.0f;
-    if (frames >= 1.0f) return 1.0f;
-    return power == 1.0f ? frames : std::pow(frames, power);
+    return std::min(dt * 60.0f, 1.0f);
+}
+
+/// The step the cloth's stiffness goes by: the steady time the cloth itself steps with (scripts/cloth_time.py) once
+/// it is set, else the frame's. With the frame's own time a stutter gave the full stiffness for one short step.
+inline float ClothStep(float steady, float frame) {
+    return steady > 0.0f && std::isfinite(steady) ? steady : frame;
 }
 
 } // namespace BbEngine::LiveClock

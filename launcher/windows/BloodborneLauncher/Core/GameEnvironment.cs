@@ -2,6 +2,21 @@
 
 namespace BloodborneLauncher.Core
 {
+    /// <summary>Only for the launch requested by a public lobby button. Saved profiles stay intact.</summary>
+    public readonly record struct JoinOverrides(bool Mods, bool Patches)
+    {
+        public void Apply(Dictionary<string, string> env)
+        {
+            if (Mods)
+            {
+                env["BB_MODS_ENABLED"] = "0";
+                env.Remove("BB_PARTY_MODS_LABEL");
+            }
+            // bb-start skips external XML discovery for an empty directory argument.
+            if (Patches) env["BB_PATCHES_DIR"] = "";
+        }
+    }
+
     /// <summary>
     /// The environment run_windows.py gets from the launcher. Most settings travel in bbport.ini
     /// (graphics, controls, online); these are the ones the engine takes from the environment.
@@ -106,7 +121,32 @@ namespace BloodborneLauncher.Core
 
         /// <summary>30, 60 and 90 are the engine's fixed presets; 120 and uncapped use the uncapped
         /// patch (scripts\run_windows.py turns them into BB_FPS=uncap with a limit).</summary>
-        public static string Fps(LauncherSettings s) => s.Str("fps_mode") is "30" or "90" or "120" or "144" or "uncap" ? s.Str("fps_mode") : "60";
+        public static string Fps(LauncherSettings s)
+        {
+            var mode = s.Str("fps_mode");
+            if (mode == Choices.Custom)
+            {
+                // A custom number that is a preset runs that tested preset.
+                var custom = CustomFps(s).ToString(System.Globalization.CultureInfo.InvariantCulture);
+                return FpsPresets.Contains(custom) ? custom : Choices.Custom;
+            }
+            return FpsPresets.Contains(mode) || mode == "uncap" ? mode : "60";
+        }
+
+        /// <summary>The custom frame limit: whole FPS from 30 to 1000 (the engine's BB_FPS_LIMIT range, FpsOptions in
+        /// engine/gpu/shim/engine/fps_options.h). It only sets the cap: the timing is the uncapped one.</summary>
+        public const int CustomFpsMin = 30;
+        public const int CustomFpsMax = 1000;
+        public const int CustomFpsDefault = 45;
+        private static readonly string[] FpsPresets = { "30", "60", "90", "120", "144" };
+
+        public static bool ValidCustomFps(int fps) => fps >= CustomFpsMin && fps <= CustomFpsMax;
+
+        public static int? ParseCustomFps(string? text) =>
+            int.TryParse((text ?? "").Trim(), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var fps) &&
+            ValidCustomFps(fps) ? fps : null;
+
+        public static int CustomFps(LauncherSettings s) => s.Int("fps_custom") is var fps && ValidCustomFps(fps) ? fps : CustomFpsDefault;
 
         /// <summary>This launch's answer about a region-changing patch while online ("keep" or
         /// "skip"; scripts/patches.py leaves it out unless "keep"), or null when none is on.</summary>
@@ -121,11 +161,12 @@ namespace BloodborneLauncher.Core
         /// (<see cref="PartyHashes"/> fingerprints it on every lobby refresh).</param>
         public static Dictionary<string, string> Build(LauncherSettings s, bool applyMods = true, bool forStart = false)
         {
+            var off = forStart ? SeamlessSettings.PendingOff : default;
             var fps = Fps(s);
             // The game mode decides which mods the game loads: mods.json is written for it before every start.
             try
             {
-                if (applyMods && CuratedMods.Apply(s, ModsDir(s))) s.Save();
+                if (applyMods && !off.Mods && CuratedMods.Apply(s, ModsDir(s))) s.Save();
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
             {
@@ -146,12 +187,10 @@ namespace BloodborneLauncher.Core
                 ["BB_PATCHES_DIR"] = PatchesDir(s),
                 ["BB_PATCHES_CONFIG"] = Path.Combine(Paths.DataDir, "patches.json"),
                 ["BB_LANGUAGE"] = s.Str("language"),
-                ["BB_FPS"] = fps,
-                ["BB_FPS_LIMIT"] = fps == "uncap" ? "0" : fps,
+                ["BB_FPS"] = fps == Choices.Custom ? "uncap" : fps,
+                ["BB_FPS_LIMIT"] = fps == Choices.Custom ? CustomFps(s).ToString(System.Globalization.CultureInfo.InvariantCulture) : fps == "uncap" ? "0" : fps,
                 ["BB_VBLANK_HZ"] = fps switch { "90" => "90", "30" or "60" => "60", _ => "0" },
                 ["PYTHONUNBUFFERED"] = "1",
-                // The engine's game-status hook (area, boss, level for a Discord status) has no reader: not installed.
-                ["LANTERN_GAME_STATUS"] = "0",
             };
             // The Old Hunters always load when they are there: there is no DLC switch (an old
             // settings file's dlc_enabled=false is ignored, so no party member runs without it).
@@ -255,7 +294,7 @@ namespace BloodborneLauncher.Core
                 env["BB_MODS_ENABLED"] = "0";
             }
             // The lobby label for a verified Nocturne (the game's mods_label); without it the game announces its mod hash.
-            if (env["BB_MODS_ENABLED"] == "1")
+            if (!off.Mods && env["BB_MODS_ENABLED"] == "1")
             {
                 try
                 {
@@ -289,6 +328,9 @@ namespace BloodborneLauncher.Core
                 env["BB_DUMP_DIR"] = artifacts;
             }
             SeamlessSettings.Apply(s, env, forStart);
+            off.Apply(env);
+            // A start under the launcher's restart cover: the game keeps its window hidden until it is ready (RestartCoverRule).
+            if (forStart && RestartCoverRule.StartToken is { } cover) env[RestartCoverRule.EnvName] = cover;
             return env;
         }
 

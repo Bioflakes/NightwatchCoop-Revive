@@ -94,6 +94,13 @@ void Buttons() {
     p = Pad({kBindConfirm, kBindBack});
     assert(p.buttons == (PadBits::kCross | PadBits::kCircle));
     g_in_menu = false;
+    for (auto [key, button] : {std::pair{SDL_SCANCODE_SPACE, PadBits::kCircle},
+                               std::pair{SDL_SCANCODE_E, PadBits::kCross}}) {
+        Keyboard keyboard;
+        PadState state;
+        host_bindings_apply(keyboard.Down(key).held, false, state);
+        assert(state.buttons == button);
+    }
     p = Pad({kBindConfirm, kBindBack});
     assert(p.buttons == 0);
     g_in_menu = true;
@@ -121,7 +128,7 @@ void IniValues() {
     assert(host_bindings_parse("interact", "E, NoSuchKey, Mouse5"));
     assert(host_binding_ini_value(kBindInteract) == "E, Mouse5");
     assert(host_bindings_parse("blood_vial", "R, 1, 2, 3, 4, 5"));
-    assert(host_binding_ini_value(kBindBloodVial) == "R, 1, 2, 3");
+    assert(host_binding_ini_value(kBindBloodVial) == "R, 1, 2, 3, 4");  // five at most
     assert(host_bindings_parse("gestures", "none") && host_binding_ini_value(kBindGestures) == "none");
     assert(Described(kBindGestures) == "Unbound");
 
@@ -203,6 +210,53 @@ void Rebinding() {
     assert(host_bind_capture_mouse(2) && host_bind_capturing() < 0);
     assert(host_binding_ini_value(kBindInteract) == "E, Mouse2" && host_binding_ini_value(kBindTransform) == "C");
     host_bind_capture_note_held(false);
+
+    // The launcher sets up to five inputs of any kind: all are kept, in an order that reads back the same.
+    const auto reads_back = [](int action, const char* value) {
+        const std::string name = host_binding_info(action).key;
+        assert(host_bindings_parse(name.c_str(), value) && host_binding_ini_value(action) == value);
+        assert(host_bindings_parse(name.c_str(), host_binding_ini_value(action).c_str()));
+        assert(host_binding_ini_value(action) == value);
+    };
+    reads_back(kBindInteract, "F1, F2, F3, F4, F5");
+    assert(host_binding_key(kBindInteract) == SDL_SCANCODE_F1 && host_binding_mouse(kBindInteract) == 0);
+    {
+        bool keys[SDL_SCANCODE_COUNT]{}, held[kBindCount]{};
+        keys[SDL_SCANCODE_F5] = true;
+        host_bindings_keys_held(keys, SDL_SCANCODE_COUNT, held);
+        assert(held[kBindInteract]);
+    }
+    reads_back(kBindInteract, "Mouse4, Mouse5, WheelUp, WheelDown, Mouse3");
+    assert(host_binding_key(kBindInteract) == 0 && host_binding_mouse(kBindInteract) == 4);
+    reads_back(kBindInteract, "F1, Mouse4, F2, F3, F4");
+    // An in-game capture replaces the main key or mouse button; the launcher's other inputs stay.
+    const auto capture_key = [](int action, SDL_Scancode key) {
+        host_bind_capture_begin(action);
+        assert(host_bind_capture_key(key));
+        host_bind_capture_note_held(false);
+    };
+    const auto capture_mouse = [](int action, int input) {
+        host_bind_capture_begin(action);
+        std::this_thread::sleep_for(std::chrono::milliseconds(320));
+        assert(host_bind_capture_mouse(input) && host_bind_capturing() < 0);
+        host_bind_capture_note_held(false);
+    };
+    capture_key(kBindInteract, SDL_SCANCODE_F6);
+    assert(host_binding_ini_value(kBindInteract) == "F6, Mouse4, F2, F3, F4");
+    capture_mouse(kBindInteract, 5);
+    assert(host_binding_ini_value(kBindInteract) == "F6, Mouse5, F2, F3, F4");
+    // One of the extra keys again: it becomes the main one and the main one stays.
+    capture_key(kBindInteract, SDL_SCANCODE_F3);
+    assert(host_binding_ini_value(kBindInteract) == "F3, Mouse5, F2, F6, F4");
+    // The mouse with a modifier: a free place, else the last extra input's; the main mouse button stays.
+    SDL_SetModState(SDL_KMOD_LCTRL);
+    capture_mouse(kBindInteract, 4);
+    assert(host_binding_ini_value(kBindInteract) == "F3, Mouse5, F2, F6, Ctrl+Mouse4");
+    assert(host_bindings_parse("interact", "F1, F2"));
+    capture_mouse(kBindInteract, 4);
+    capture_mouse(kBindInteract, 4);
+    SDL_SetModState(SDL_KMOD_NONE);
+    assert(host_binding_ini_value(kBindInteract) == "F1, F2, Ctrl+Mouse4");
 
     host_bind_note_clear_key();
     assert(host_bind_take_clear_key() && !host_bind_take_clear_key());
@@ -301,6 +355,58 @@ void MouseCameraTurn() {
     MouseTurn::Turn(0, -10000, s, pitch, yaw, -0.5f, 0.5f);
     assert(pitch == -0.5f);
 }
+
+// Dodge / Backstep / Sprint keys (bind.dodge, ...; none by default) and the controller's buttons for them
+// (host_bindings_pad_actions): both reach the pad as Circle through host_bindings_dodge (pad_actions_rules.h).
+void PadActionKeys() {
+    host_bindings_load_defaults();
+    g_in_menu = false;
+    for (int a : {kBindDodge, kBindBackstep, kBindSprint})
+        assert(host_binding_key(a) == 0 && host_binding_mouse(a) == 0 && host_binding_info(a).button == 0);
+    assert(std::string(host_binding_info(kBindBackstep).key) == "backstep");
+    assert(host_bindings_parse("dodge", "N") && host_binding_key(kBindDodge) == SDL_SCANCODE_N);
+    assert(host_bindings_parse("sprint", "Mouse4") && host_binding_mouse(kBindSprint) == 4);
+    Keyboard k;
+    k.Down(SDL_SCANCODE_N);
+    PadState p;
+    host_bindings_apply(k.held, false, p);
+    assert(p.buttons == 0);  // nothing at once: the tap is made below
+    assert(!host_bindings_dodge(1000, false, p) && (p.buttons & PadBits::kCircle));
+    PadState sprint;
+    host_bindings_pad_actions(4);
+    assert(host_bindings_dodge(1100, false, sprint) && (sprint.buttons & PadBits::kCircle));
+    PadState menu;
+    host_bindings_pad_actions(1);
+    assert(!host_bindings_dodge(1200, true, menu) && menu.buttons == 0);
+    k.Down(SDL_SCANCODE_N, false);
+    host_bindings_load_defaults();
+    g_in_menu = true;
+}
+
+// Quick item and personal effect keys (bind.quick_item_1 .., none by default): held as actions, never a pad press.
+void ItemKeyBindings() {
+    host_bindings_load_defaults();
+    g_in_menu = false;
+    for (int a = kBindQuickItem1; a <= kBindPersonal6; ++a)
+        assert(host_binding_key(a) == 0 && host_binding_mouse(a) == 0 && host_binding_info(a).button == 0 &&
+               !host_binding_menu_only(a));
+    assert(kBindPersonal6 - kBindQuickItem1 == 11);
+    for (int i = 0; i < 6; ++i) {
+        assert(std::string(host_binding_info(kBindQuickItem1 + i).key) == "quick_item_" + std::to_string(i + 1));
+        assert(std::string(host_binding_info(kBindPersonal1 + i).key) == "personal_effect_" + std::to_string(i + 1));
+    }
+    assert(host_bindings_parse("quick_item_3", "3") && host_bindings_parse("personal_effect_1", "Shift+3"));
+    Keyboard k;
+    k.Down(SDL_SCANCODE_3);
+    assert(k.held[kBindQuickItem1 + 2] && !k.held[kBindPersonal1]);
+    PadState p;
+    host_bindings_apply(k.held, false, p);
+    assert(p.buttons == 0);
+    k.Down(SDL_SCANCODE_LSHIFT);
+    assert(!k.held[kBindQuickItem1 + 2] && k.held[kBindPersonal1]);
+    host_bindings_load_defaults();
+    g_in_menu = true;
+}
 }
 
 int main() {
@@ -315,6 +421,8 @@ int main() {
     Rebinding();
     MenuKeys();
     MouseCameraTurn();
+    PadActionKeys();
+    ItemKeyBindings();
     std::puts("PC input: PASS (defaults, movement and walking, buttons and touchpad, bbport.ini values, modifiers, "
-              "rebinding, the menus' shoulder keys, the mouse camera's turn)");
+              "rebinding, the menus' shoulder keys, the mouse camera's turn, dodge/backstep/sprint keys and buttons, item keys)");
 }

@@ -2,8 +2,10 @@
 #include "input.h"
 #include "bindings.h"
 #include "ini_bindings.h"
+#include "item_keys.h"
 #include "menu_pointer.h"
 #include "mouse_camera.h"
+#include "overlay_hold.h"
 #include "../bbport_overlay.h"
 #include "../bbport_settings.h"
 #include "../engine/change_appearance.h"
@@ -94,6 +96,11 @@ bool g_turning_hunter = false;
 
 constexpr float kDragStepPixels = 8, kDragStartPixels = 6;
 bool g_dragging_value = false, g_drag_moved = false;
+// Lantern 0.9.41: the game's sprint wait (a float of 0.4 s in the 1.09 eboot's data); 0 while the Sprint key or
+// button is held, so it sprints at once (pad_actions_rules.h). Null: another game file, the wait stays.
+constexpr std::size_t kSprintHoldAt = 0x5127b48;
+constexpr float kSprintHold = 0.4f;
+std::atomic<float*> g_sprint_hold{nullptr};
 float g_drag_anchor = 0;
 int g_drag_steps = 0;
 bool g_drag_released = true;
@@ -122,6 +129,14 @@ void WatchSprint(const bool held[kBindCount]) {
                  held[kBindMoveR] ? "R" : "");
     }
     was_sprinting = sprinting;
+}
+
+// The quick item / personal effect keys down on this read (item_keys_rules.h bits), for ItemKeys::Held.
+std::uint32_t g_item_keys = 0;
+std::uint32_t ItemKeyBits(const bool held[kBindCount]) {
+    std::uint32_t mask = 0;
+    for (int a = kBindQuickItem1; a <= kBindPersonal6; ++a) mask |= std::uint32_t(held[a]) << (a - kBindQuickItem1);
+    return mask;
 }
 
 void ApplyMouseBindings(std::uint32_t inputs, bool keyboard_strong, PadState& pad) {
@@ -262,6 +277,7 @@ void AddKeyboardAndMouse(PadState& pad, const bool* keys, int nkeys, const Mouse
         const bool gather = held[kBindGather] || mh[kBindGather];
         if (gather && !gather_held && coop::gather::HotkeyAvailable()) coop::gather::RequestFromHotkey("Gather key");
         gather_held = gather;
+        g_item_keys = ItemKeyBits(held) | ItemKeyBits(mh);
     }
 
     if (g_turning_hunter) {
@@ -274,6 +290,8 @@ void AddKeyboardAndMouse(PadState& pad, const bool* keys, int nkeys, const Mouse
         pad.rx = StickFromUnit(fx);
         pad.ry = StickFromUnit(fy);
     }
+    const bool sprint_at_once = host_bindings_dodge(now, menu, pad);
+    if (float* hold = g_sprint_hold.load(std::memory_order_relaxed)) *hold = sprint_at_once ? 0.0f : kSprintHold;
     g_last_buttons = pad.buttons;
 }
 }
@@ -297,12 +315,18 @@ bool Enabled() { return g_active.load(std::memory_order_relaxed) && BbSettings::
 bool Install(std::uint8_t* image, std::size_t size) {
     if (!BbSettings::Get().pc_controls) return false;
     LoadBindings();
-    BbInputConfig::append_bindings = [](BbInputConfig::Items& lines) {
+    BbInputConfig::RegisterBindings([](BbInputConfig::Items& lines) {
         for (int a = 0; a < kBindDebugMenu; ++a)
             lines.emplace_back(std::string("bind.") + host_binding_info(a).key, host_binding_ini_value(a));
-    };
+    });
     g_saved_serial = host_bindings_serial();
     const bool camera = MouseCamera::Install(image, size);
+    if (size >= kSprintHoldAt + sizeof(float)) {
+        float hold = 0;
+        std::memcpy(&hold, image + kSprintHoldAt, sizeof hold);
+        if (hold == kSprintHold) g_sprint_hold.store(reinterpret_cast<float*>(image + kSprintHoldAt), std::memory_order_relaxed);
+        else host_log("the Sprint key sprints after the game's own wait (not the 1.09 game code)");
+    }
     MenuPointer::Install(image, size);
     g_active.store(true, std::memory_order_relaxed);
     host_log("keyboard and mouse play on, the mouse camera %s", camera ? "ready" : "unavailable");
@@ -339,7 +363,9 @@ void Event(const SDL_Event& e, bool blocked) {
         break;
     default: break;
     }
-    if (blocked) return;
+    // A mouse button let go of over the overlay is let go of for the game too (Lantern a4b92fcc6): else it stays
+    // held after the menu or map closes.
+    if (blocked && e.type != SDL_EVENT_MOUSE_BUTTON_UP) return;
     switch (e.type) {
     case SDL_EVENT_KEY_DOWN:
         NoteDevice(InputDevice::KeyboardMouse);
@@ -362,20 +388,18 @@ void Event(const SDL_Event& e, bool blocked) {
     }
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
     case SDL_EVENT_MOUSE_BUTTON_UP: {
-        NoteDevice(InputDevice::KeyboardMouse);
         const int button = e.button.button;
         const std::uint32_t bit = button >= 1 && button <= 5 ? 1u << (button - 1) : 0;
         const bool down = e.type == SDL_EVENT_MOUSE_BUTTON_DOWN;
+        if (!blocked) NoteDevice(InputDevice::KeyboardMouse);
         const bool rebound = down && host_bind_capture_mouse(button);
         std::scoped_lock lock(g_mouse_lock);
-        g_mouse.x = e.button.x;
-        g_mouse.y = e.button.y;
-        if (down) {
-            g_mouse.held |= bit;
-            if (!rebound) g_mouse.pressed |= bit;
-        } else {
-            g_mouse.held &= ~bit;
+        if (!blocked) {
+            g_mouse.x = e.button.x;
+            g_mouse.y = e.button.y;
         }
+        g_mouse.held = overlay_hold_mouse(g_mouse.held, blocked, down, bit);
+        if (down && !blocked && !rebound) g_mouse.pressed |= bit;
         break;
     }
     case SDL_EVENT_MOUSE_WHEEL:
@@ -530,6 +554,7 @@ extern "C" int bbgpu_pc_input(BbPcPad* d, const bool* keys, int nkeys, int gamep
     const auto& s = BbSettings::Get();
     if (!g_active.load(std::memory_order_relaxed) || !s.pc_controls) {
         g_wants_relative = false;
+        ItemKeys::Held(d->items, runtime_pad_remap_blocking() != 0);  // the controller's item buttons need no PC controls
         return 0;
     }
     PadState pad;
@@ -565,8 +590,14 @@ extern "C" int bbgpu_pc_input(BbPcPad* d, const bool* keys, int nkeys, int gamep
         if (g_text_entry) held_from_text = ~0u;
         pad = PadState{};
         g_wants_relative = false;
+        ItemKeys::Held(0, true);
     } else {
+        // The controller's Dodge / Backstep / Sprint buttons (pad.dodge=...): made from Circle as their keys are; in a
+        // menu they are Circle (back), as on the game's own button.
+        host_bindings_pad_actions(d->actions);
+        if (menu && d->actions) pad.buttons |= PadBits::kCircle;
         AddKeyboardAndMouse(pad, keys, nkeys, mouse, menu, keys_move_hunter, camera);
+        ItemKeys::Held(g_item_keys | d->items, menu);
         held_from_text &= pad.buttons;
         pad.buttons &= ~held_from_text;
     }

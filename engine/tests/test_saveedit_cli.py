@@ -67,7 +67,7 @@ class SaveEditorCliTests(unittest.TestCase):
         self.assertEqual(self.file.read_bytes(), self.original)
 
     def test_flag_labels_without_ids(self):
-        rows = cli.flag_rows(names.Catalogue())
+        rows = cli.flag_rows(names.Catalogue(), model.SaveModel(self.original))
         self.assertTrue(rows)
         for flag, kind, group, label in rows:
             self.assertNotIn(f"[{flag}]", label)
@@ -469,6 +469,40 @@ class SaveEditorCliTests(unittest.TestCase):
         self.assertEqual([(r["kind"], r["number"], r["count"]) for r in after["items"] if r["section"] == model.STORAGE],
                          [("goods", 1100, 30), ("weapon", 4000000, 1)])
         self.assertEqual(len([r for r in after["items"] if r["section"] == 0]), 3)
+
+    def test_waiting_ending_is_offered_only_while_set_and_only_cleared(self):
+        # An ending waits, Childhood's Beginning, the Doll's pick, and the bosses it needed dead: it plays again on
+        # their flags, so they go with it.
+        waiting = [12100730, 12100733, 12100734, 12101800, 12101850]
+        other = 12401800  # another boss's kill flag stays
+        self.assertNotIn(12100730, [f["id"] for f in self.call("show")[1]["flags"]])
+        save = model.SaveModel(self.file.read_bytes())
+        for f in waiting + [other]:
+            save.set_flag(f)
+        self.file.write_bytes(save.to_bytes())
+        shown = self.call("show")[1]
+        self.assertEqual([(f["kind"], f["on"]) for f in shown["flags"] if f["id"] == 12100730], [("ending", True)])
+        for on, code in ((True, 1), (False, 0)):
+            self.assertEqual(self.call("apply", dict(revision=shown["revision"], flags=[dict(id=12100730, on=on)]))[0], code)
+        after = model.SaveModel(self.file.read_bytes())
+        self.assertEqual([after.flag(f) for f in waiting + [other]], [False] * len(waiting) + [True])
+        self.assertNotIn(12100730, [f["id"] for f in self.call("show")[1]["flags"]])
+
+    def test_storage_takes_600_vials_and_bullets(self):
+        self.file.write_bytes(test_saveedit.full_save(name="Tester"))
+        goods = {900: "Quicksilver Bullets", 1000: "Blood Vial", 3000: "Blood Stone Shard"}
+        catalogue = names.Catalogue({"names": {"goods": goods}, "ids": {"goods": list(goods)}})
+        with patch.object(names.Catalogue, "load", return_value=catalogue):
+            revision = self.call("show")[1]["revision"]
+            for number, count, storage in ((900, 601, True), (1000, 601, True), (3000, 100, True), (900, 100, False), (1000, 100, False)):
+                with self.subTest(number=number, count=count, storage=storage):
+                    self.assertEqual(self.call("apply", dict(revision=revision, add=[
+                        dict(category=4, number=number, count=count, storage=storage)]))[0], 1)
+            code, reply = self.call("apply", dict(revision=revision, add=[
+                dict(category=4, number=n, count=c, storage=True) for n, c in ((900, 600), (1000, 600), (3000, 99))]))
+            self.assertEqual(code, 0, reply)
+            stored = [(r["number"], r["count"]) for r in self.call("show")[1]["items"] if r["section"] == model.STORAGE]
+        self.assertEqual(stored, [(900, 600), (1000, 600), (3000, 99)])
 
     def test_add_items_refuses_what_is_not_offered(self):
         bad = ([dict(category=4, number=999)], [dict(category=4, number=1000, count=100)],

@@ -59,6 +59,20 @@ elseif (BB_PGO STREQUAL "use")
                         -fprofile-correction -Wno-missing-profile -Wno-coverage-mismatch)
 endif()
 
+# bbport: the C++ library's own checks (BB_HARDENING in build.sh; none: as before). fast is the mode libc++
+# makes for release builds: bounds of operator[] on vector, span, string and array, and valid iterator ranges;
+# a failed check stops at once (a trap, seen as an illegal instruction). extensive adds cheap checks for
+# logic errors, debug is for tests. Changed functions no longer match a profile made without it: record
+# a new one (BB_PGO=generate) before judging the speed.
+set(BB_HARDENING "none" CACHE STRING "C++ library checks: none, fast, extensive, debug")
+if (NOT BB_HARDENING MATCHES "^(none|fast|extensive|debug)$")
+    message(FATAL_ERROR "BB_HARDENING must be none, fast, extensive or debug, not '${BB_HARDENING}'")
+elseif (NOT BB_HARDENING STREQUAL "none")
+    string(TOUPPER "${BB_HARDENING}" bb_hardening_mode)
+    # libstdc++ (Linux) has one level.
+    add_compile_definitions(_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_${bb_hardening_mode} _GLIBCXX_ASSERTIONS)
+endif()
+
 find_package(Vulkan REQUIRED)
 find_package(fmt REQUIRED)
 find_package(Boost REQUIRED)
@@ -247,6 +261,7 @@ add_host_shader(upscale_merge.comp upscale_merge_comp)
 add_host_shader(upscale_debug.comp upscale_debug_comp)
 add_host_shader(upscale_debug.comp upscale_debug_ldr_comp LDR_OUTPUT=1)
 add_host_shader(upscale_reactive.comp upscale_reactive_comp)
+add_host_shader(particle_mask.comp particle_mask_comp)
 add_host_shader(taa.comp taa_comp)
 add_host_shader(taa_sharpen.comp taa_sharpen_comp)
 add_host_shader(taa_sharpen.comp taa_sharpen_ldr_comp LDR_OUTPUT=1)
@@ -454,6 +469,9 @@ target_link_libraries(pipeline-archive-test PRIVATE fmt::fmt)
 add_executable(motion-history-test EXCLUDE_FROM_ALL ../tests/test_motion_history.cpp)
 target_compile_options(motion-history-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 target_include_directories(motion-history-test PRIVATE ..)
+add_executable(motion-target-test EXCLUDE_FROM_ALL ../tests/test_motion_target.cpp)
+target_compile_options(motion-target-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(motion-target-test PRIVATE shadps4)
 add_executable(occlusion-test EXCLUDE_FROM_ALL ../tests/test_occlusion.cpp)
 target_compile_options(occlusion-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 target_include_directories(occlusion-test PRIVATE ..)
@@ -504,6 +522,15 @@ if (WIN32)
     target_link_libraries(taa-shader-test PRIVATE winmm ws2_32 psapi onecore)
 endif()
 add_dependencies(taa-shader-test host_shaders)
+# The particle mask (particle_mask.comp, the give-back after TAA) on a real device: a flake, a haze, a fog's edge.
+add_executable(particle-mask-shader-test EXCLUDE_FROM_ALL ../tests/test_particle_mask_shader.cpp ../tests/test_gpu_runtime_stubs.cpp)
+target_include_directories(particle-mask-shader-test PRIVATE shim shadps4 ${SHADER_INCLUDE} third_party/gcn/include)
+target_compile_options(particle-mask-shader-test PRIVATE -UNDEBUG -fPIC)
+target_link_libraries(particle-mask-shader-test PRIVATE bbgpu)
+if (WIN32)
+    target_link_libraries(particle-mask-shader-test PRIVATE winmm ws2_32 psapi onecore)
+endif()
+add_dependencies(particle-mask-shader-test host_shaders)
 
 # The in-game map's renderer drawn offscreen (tests/map_render.cpp; needs a Vulkan device and baked maps).
 add_executable(bb-map-render EXCLUDE_FROM_ALL ../tests/map_render.cpp ../tests/test_gpu_runtime_stubs.cpp)

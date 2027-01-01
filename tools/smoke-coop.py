@@ -10,10 +10,11 @@ import subprocess
 import sys
 import time
 
+from artifacts import artifact_root
+from smoke_common import CRASH_RX
+
 REPO = Path(__file__).resolve().parent.parent
-ARTIFACTS = Path(os.environ.get('BB_ARTIFACT_ROOT', r'D:\project-artifacts\BloodborneSeamless'))
-if not ARTIFACTS.anchor or not Path(ARTIFACTS.anchor).exists():
-    ARTIFACTS = REPO / 'work' / 'artifacts'  # as tools/smoke-game.py
+ARTIFACTS = artifact_root()
 
 
 WORKER = REPO / 'tools' / 'online-worker'
@@ -81,6 +82,22 @@ def read_status(path):
         return {}
 
 
+class StatusFile:
+    """A game's party_status.json. A read that meets the game rewriting it fails for a moment: the last good one counts for
+    up to 2 s, else that moment reads as "not joined" and the 15 s of a stable session begin again."""
+
+    def __init__(self, path, clock=time.monotonic):
+        self.path, self.clock, self.last, self.at = path, clock, {}, None
+
+    def read(self):
+        now, status = self.clock(), read_status(self.path)
+        if status:
+            self.last, self.at = status, now
+        elif self.at is None or now - self.at > 2:
+            self.last = {}
+        return self.last
+
+
 def joined(status, need=1):
     """In the session with at least `need` remote players connected and in the world."""
     return status.get('state') == 'joined' and sum(
@@ -94,6 +111,53 @@ ROLES = ('host', 'guest', 'guest2', 'guest3', 'guest4')
 
 def guest_roles(count):
     return ['guest'] + [f'guest{n}' for n in range(2, count + 1)]
+
+
+JOIN_AFTER = 45  # seconds after the host's code: the guests may join even when the host is not in its world yet
+
+
+class JoinGate:
+    """When the guests may join: once the host is in its world, as when a player sends a code to friends (a cold guest
+    always came that late; a warm one is at its title before the host's world is up). The guests start as soon as the
+    host published its code and wait at the title for `file`, which gets the host's code then."""
+
+    def __init__(self, code, file, host_status):
+        self.code, self.file, self.host_status, self.seen_at = code, file, host_status, None
+
+    def poll(self):
+        if self.file.exists():
+            return True
+        if not self.code.exists():
+            return False
+        if self.seen_at is None:
+            self.seen_at = time.monotonic()
+        in_world = any(m.get('local') and m.get('in_world') for m in read_status(self.host_status).get('members', []))
+        if not in_world and time.monotonic() - self.seen_at < JOIN_AFTER:
+            return False
+        part = self.file.with_suffix('.part')
+        shutil.copyfile(self.code, part)
+        part.replace(self.file)
+        print('The guests may join: ' + ('the host is in its world.' if in_world else
+                                         f'the host is not in its world {JOIN_AFTER} s after its code.'), flush=True)
+        return True
+
+
+def due_kills(kills, logs):
+    """A row's "kill": {role: [ROLE, REGEX]}: the roles whose game ends now, its processes killed (a crash, a power cut),
+    as ROLE's log shows REGEX."""
+    return [seed for seed, (role, line) in kills.items() if re.search(line, logs.get(role, ''))]
+
+
+def take_game(games, children, seed):
+    """The game of `seed`, out of the run: from here on the run (its end, its verdict) is the other games'."""
+    child = games.pop(seed)
+    children.remove(child)
+    return child
+
+
+def exited_games(games):
+    """The roles whose game ended by itself; one the row killed is not among `games` any more."""
+    return [seed for seed, child in games.items() if child.poll() is not None]
 
 
 def load_scenario(name, path=None):
@@ -181,11 +245,6 @@ def failure_note(rows, text, crashes, joined_seconds, harness, ended='', tail=12
     return note
 
 
-# The engine's own fault / stop lines (probe.c, runtime_kernel.c), Vulkan errors and visy's common smoke
-# negatives (smoke_party.py check_common: Session lost, boot stall); not the party's
-# benign "host gone ... its crash restart" notice, nor the optional trace of a caught C++ exception
-# ("C++ exception, thread N", BB_LOG_CXX_EXCEPTIONS from smoke-game.py; as tools/log_digest.py).
-CRASH_RX = r'(?i)(?:guest|host) fault|uncaught C\+\+ exception|VK_ERROR|STOP: guest raised|assertion failed|EXCEPTION_ACCESS|fatal error|Session lost|\[WATCHDOG\] Boot stalled'
 CRASH_BYTES_RX = re.compile(CRASH_RX.encode())
 
 
@@ -230,8 +289,11 @@ def main():
                              'every other mod-game-* overlay in its out folder, even a running game one).')
     parser.add_argument('--host-env', action='append', default=[], metavar='NAME=VALUE')
     parser.add_argument('--guest-env', action='append', default=[], metavar='NAME=VALUE')
+    parser.add_argument('--cold', action='store_true', help='No game starts from the warm cache (smoke-game --cold).')
     parser.add_argument('--guest-start-after', type=float, default=0,
                         help='Start the guests this many seconds after the host published its code (a late join).')
+    parser.add_argument('--host-fps', help='Frame-rate preset of the host (smoke-game --fps).')
+    parser.add_argument('--guest-fps', help='Frame-rate preset of every guest (smoke-game --fps).')
     parser.add_argument('--no-join', action='store_true', help='The run proves a refusal: nobody may join.')
     parser.add_argument('--guests', type=int, choices=[1, 2, 3, 4],
                         help='Guests to run (default: the scenario\'s "guests", else 1); all copy --seed-guest.')
@@ -258,6 +320,7 @@ def main():
     artifacts = ARTIFACTS / run
     artifacts.mkdir(parents=True)
     code = artifacts / 'host-code.txt'
+    join_code = artifacts / 'join-code.txt'  # what the guests read (JoinGate)
     children = []
     helpers = []  # an online row's Worker and the launchers' online services beside the games
     logs = []
@@ -265,7 +328,7 @@ def main():
     offsets = {}
     evidence = []
     env = dict(os.environ, BB_PARTY_AUTOCONTINUE='1', BB_PARTY_PERF='1', BB_PARTY_PERF_SECONDS='5',
-               BB_PARTY_TEST_INVINCIBLE='1')
+               BB_PARTY_TEST_INVINCIBLE='1', BB_PARTY_CODE_WAIT='180')
     env.update(scenario.get('env', {}))  # a row's own switches (e.g. a progress clear for a boss fight)
     env.update(pairs(args.env))
     try:
@@ -287,7 +350,11 @@ def main():
             worker, online = start_worker(args.port_base + 50, artifacts)
             helpers.append(worker)
             print(f'Local Worker for the online services: {online}', flush=True)
-        players = [('host', 'host', args.port_base)] + [('join', seed, args.port_base + 1 + i) for i, seed in enumerate(guests)]
+        # "guest_port_same": true: every guest asks for the host's party port, as a second game on a player's PC does
+        # (every install has the default port): its game finds the port taken and moves to the next one.
+        same_port = scenario.get('guest_port_same', False)
+        players = [('host', 'host', args.port_base)] + [('join', seed, args.port_base + (0 if same_port else 1 + i))
+                                                       for i, seed in enumerate(guests)]
         for role, seed, port in players:
             name = f'{run}-{seed}'
             user = REPO / 'work' / f'smoke-{name}' / 'user'
@@ -301,12 +368,14 @@ def main():
                 if (source / fixture).exists():
                     shutil.copy2(source / fixture, user / fixture)
             states[seed] = user / 'party_status.json'
+            if role == 'host':
+                gate = JoinGate(code, join_code, states[seed])
             native_log = ARTIFACTS / f'smoke-{name}' / 'session.log'
             offsets[seed] = native_log
             output = (artifacts / f'{seed}-harness.log').open('w', encoding='utf-8')
             logs.append(output)
             command = [sys.executable, '-u', str(REPO / 'tools/smoke-game.py'), '--name', name,
-                       '--role', role, '--port', str(port), '--code-file', str(code),
+                       '--role', role, '--port', str(port), '--code-file', str(code if role == 'host' else join_code),
                        # This harness ends every game at once (its own deadline below); a game's own deadline is only
                        # a safety net. With it at args.seconds the host, started first, stopped first, and the guests'
                        # last lines read "the host left" as if the link had broken.
@@ -315,12 +384,19 @@ def main():
                        '--party-name', 'HostSmoke' if role == 'host' else 'GuestSmoke' + seed[len('guest'):]]
             if args.game:
                 command += ['--game', args.game]
+            if args.cold:
+                command += ['--cold']
+            if scenario.get('lan'):  # the PC's own LAN address, not the loopback test mode
+                command += ['--lan']
             mods = args.mods
             own = args.host_mods if role == 'host' else args.guest_mods
             if own is not None:
                 mods = None if own.lower() == 'none' else Path(own)
             if mods:
                 command += ['--mods', str(mods.resolve())]
+            fps = args.host_fps if role == 'host' else args.guest_fps
+            if fps:
+                command += ['--fps', fps]
             if args.probe:
                 command += ['--probe', str(args.probe.resolve())]
             if role == 'host' and args.host_engine:
@@ -337,6 +413,10 @@ def main():
             child_env.update(pairs(args.host_env if role == 'host' else args.guest_env))
             # "{artifacts}" in a row's value: this run's evidence folder (a file both games share, e.g. a guest code file)
             child_env = {k: v.replace('{artifacts}', str(artifacts)) if isinstance(v, str) else v for k, v in child_env.items()}
+            if role != 'host' and child_env.get('BB_PARTY_CODE'):
+                # A guest with the host's address does not read the code file: it starts once the guests may join.
+                while not gate.poll() and children[0].poll() is None:
+                    time.sleep(0.1)
             if role != 'host' and seed == guests[0] and args.guest_start_after > 0:
                 print(f'Late join: the guest starts in {args.guest_start_after:.0f} s.', flush=True)
                 time.sleep(args.guest_start_after)
@@ -354,15 +434,18 @@ def main():
             if role == 'host':
                 deadline = time.monotonic() + 90
                 while not code.exists() and child.poll() is None and time.monotonic() < deadline:
-                    time.sleep(0.5)
+                    time.sleep(0.1)
                 if not code.exists():
                     raise RuntimeError('The host did not publish a connection code.')
             elif seed != guests[-1]:
                 # The next guest waits for this one's party tick: starts share engine/out (patches.bin).
                 deadline = time.monotonic() + 90
                 while not states[seed].exists() and child.poll() is None and time.monotonic() < deadline:
-                    time.sleep(0.5)
+                    gate.poll()
+                    time.sleep(0.1)
         print(f'{len(players)} headless, muted instances running; evidence: {artifacts}', flush=True)
+        games = dict(zip([seed for _, seed, _ in players], children))
+        kills = dict(scenario.get('kill', {}))
         was_joined = False
         stable_joined_at = None
         stable_seconds = 0
@@ -372,9 +455,12 @@ def main():
         positions = {seed: 0 for seed in offsets}
         stopped_early = False
         crash_at = None  # a crash line fails the row: stop a few seconds later instead of at the deadline
+        statuses = {seed: StatusFile(path) for seed, path in states.items()}
+        gone_at = None  # so does a game that exited by itself (no row lets one)
         next_expect_check = 0
         deadline = time.monotonic() + args.seconds + 20
         while time.monotonic() < deadline and any(child.poll() is None for child in children):
+            gate.poll()
             for seed, path in offsets.items():
                 if path.exists():
                     with path.open('rb') as native:
@@ -389,7 +475,19 @@ def main():
                         print(f'Crash line in the {seed} log: ending the run in 5 s.', flush=True)
             if crash_at is not None and time.monotonic() - crash_at >= 5:
                 break
-            snapshot = {seed: read_status(path) for seed, path in states.items()}
+            for seed in due_kills(kills, read_logs(offsets)) if kills else ():
+                del kills[seed]
+                child = take_game(games, children, seed)
+                subprocess.run(['taskkill', '/PID', str(child.pid), '/T', '/F'], capture_output=True)
+                child.wait(timeout=30)
+                print(f'The game of the {seed} killed, as the row says.', flush=True)
+            gone = exited_games(games)
+            if gone_at is None and gone:
+                gone_at = time.monotonic()
+                print(f'The game of the {", ".join(gone)} exited: ending the run in 5 s.', flush=True)
+            if gone_at is not None and time.monotonic() - gone_at >= 5:
+                break
+            snapshot = {seed: status.read() for seed, status in statuses.items()}
             if invader_key and not invader_sent and snapshot['host'].get('relay') == 'registered':
                 command = {'v': 2, 'q': os.urandom(8).hex(), 'cmds': [{'seq': 1, 'action': 'relay_invader', 'key': invader_key}]}
                 temp = states['host'].with_name('party_command.json.tmp')
@@ -420,17 +518,17 @@ def main():
                 joined_after_boundary_at = None
             # A scenario ends as soon as every expected line is there (no idle time to the deadline).
             if expects and (stable_seconds >= 15 or no_join) and not args.require_boundary and time.monotonic() >= next_expect_check:
-                next_expect_check = time.monotonic() + 5
+                next_expect_check = time.monotonic() + 1
                 if all(r['passed'] for r in check_expects(expects, read_logs(offsets))):
                     print('Every expected line seen: ending the run.', flush=True)
                     stopped_early = True
                     break
-            time.sleep(0.5)
+            time.sleep(0.2)
         at_deadline = all(child.poll() is None for child in children)  # the run's end, not a game's exit
-        if stopped_early or crash_at is not None or at_deadline:
+        if stopped_early or crash_at is not None or gone_at is not None or at_deadline:
             for child in children:
                 subprocess.run(['taskkill', '/PID', str(child.pid), '/T', '/F'], capture_output=True)
-        exits = [child.wait(timeout=15) for child in children]
+        exits = [child.wait(timeout=30) for child in children]
         text = read_logs(offsets)
         boundary = any(re.search(r'K3: stage-record change with a session[^\n]*, [1-4] member chr', log) for log in text.values())
         cleared = {seed: log.count('stale map hit cleared') for seed, log in text.items()}
@@ -473,7 +571,7 @@ def main():
         for child in children + helpers:
             if child.poll() is None:
                 subprocess.run(['taskkill', '/PID', str(child.pid), '/T', '/F'], capture_output=True)
-                child.wait(timeout=15)
+                child.wait(timeout=30)
         for output in logs:
             output.close()
 

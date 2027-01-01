@@ -2,7 +2,7 @@
 // Down and revive, the game side (the decisions are party_revive_rules.h; spec
 // engine/docs/party/down_revive.md). With the host's rule on, a killing blow
 // puts the local hunter down at 1 HP (the game's IsNoDead answer is held), lying on the ground; a ring of segments
-// drains with teammates' strikes (Task 6) and the down ends in a revive, or in the game's own death.
+// drains with teammates' strikes and the down ends in a revive, or in the game's own death.
 // Env: BB_PARTY_DOWN_REVIVE_HOOK=0 never installs the hook.
 #pragma once
 

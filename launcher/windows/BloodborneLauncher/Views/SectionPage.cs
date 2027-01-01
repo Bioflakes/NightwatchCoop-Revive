@@ -80,6 +80,32 @@ namespace BloodborneLauncher.Views
             page.OnShown();
         }
 
+        private LauncherPage? Current =>
+            _current >= 0 && Sections[_current].Page is { } type && _pages.TryGetValue(type, out var page) ? page : null;
+
+        public override bool Capturing => Current?.Capturing == true;
+
+        public override void Retire()
+        {
+            foreach (var page in _pages.Values) page.Retire();
+            base.Retire();
+        }
+
+        /// <summary>bbport.ini changed: the sections showing it are made again, the one on the screen at once (when this
+        /// tab is the one shown) and where the player was on it.</summary>
+        public void RebuildIniSections(bool shown)
+        {
+            var current = Current;
+            foreach (var (type, page) in _pages.ToArray())
+                if (page.ShowsIni && _pages.Remove(type)) page.Retire();
+            if (current is not { ShowsIni: true }) return;
+            var view = current.View();  // the scroll and the open sections outlive Retire
+            var made = PageOf(current.GetType());
+            made.RestoreView(view);
+            _frame.Navigate(made);
+            if (shown) made.OnShown();
+        }
+
         public override void OnShown()
         {
             if (_current >= 0 && Sections[_current].Page is { } type && _pages.TryGetValue(type, out var page))

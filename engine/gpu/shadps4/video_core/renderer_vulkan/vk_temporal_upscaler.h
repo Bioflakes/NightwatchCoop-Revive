@@ -24,6 +24,7 @@
 #include "video_core/renderer_vulkan/vk_fsr4.h"
 #include "video_core/renderer_vulkan/vk_hdr_native.h"
 #include "video_core/renderer_vulkan/upscaler_skips.h"
+#include "video_core/renderer_vulkan/particle_mask.h"
 #include "video_core/texture_cache/image.h"
 
 struct FfxVkPortableUpscaleContext;
@@ -70,6 +71,10 @@ public:
     /// A blended (transparent) draw into the scene color that is not a full-screen pass: the
     /// first one of a frame snapshots the opaque scene for the reactive mask.
     void OnBlendedSceneDraw();
+
+    /// A draw the frame's particles begin at (particle_mask.h): the first one of a frame
+    /// snapshots the scene for the particle mask (particle_mask=1).
+    void OnParticleDraw();
 
     /// A full-screen pass into the scene color: after a snapshot, the reactive mask is taken
     /// before it (the fog composite rewrites every pixel).
@@ -192,6 +197,9 @@ private:
     void RunScaled();
     /// world: this frame drew the 3D world into `color` (its whole image is copied).
     void RunUiOnly(VideoCore::ImageId color, VideoCore::ImageId depth, bool world);
+    /// bbport (BB_UPSCALER_PREPARE, after Supermedo 4c59e6304): the scaled path's images and the
+    /// DLSS feature made on a menu frame, once, so the first world frame does not make them.
+    void PrepareScaled();
     void BlackBars(vk::Image target, vk::ImageLayout layout, u32 w, u32 h);
     void EnsureUiResources(u32 width, u32 height, vk::Format color, vk::Format depth);
     void PrepareUiDepth(VideoCore::ImageId depth);
@@ -221,7 +229,12 @@ private:
     [[nodiscard]] bool ReducedScene(const VideoCore::Image& color) const;
     /// Available and switched on (menu setting, toggle 1 << 24).
     [[nodiscard]] bool Active() const;
-    [[nodiscard]] bool ReactiveOn() const;
+    [[nodiscard]] ParticleMask::Mask MaskKind() const;
+    [[nodiscard]] bool ReactiveOn() const { return MaskKind() != ParticleMask::Mask::None; }
+    /// Copies w x h of the scene colour into opaque_image.
+    void SnapshotScene(VideoCore::Image& color, bool reduced, u32 w, u32 h);
+    /// Records this frame's mask from the snapshot and the scene colour as it stands.
+    void TakeMask();
     bool UiComposed() const;
     vk::Format UiColorFormat(const VideoCore::Image& color) const;
     void RunPsychoScaled();
@@ -361,6 +374,8 @@ private:
     /// context is new; kept by it for the dispatches that follow.
     void ApplyFsr3Tuning();
     bool resources_ready = false; ///< images below match width/height/out size
+    bool resources_made = false;  ///< bbport: resources were ready once (EnsureResources waits)
+    bool scaled_prepared = false; ///< bbport: PrepareScaled ran (once)
     bool resources_fsr4 = false;  ///< made for FSR 4 (no FSR 3 context)
     bool resources_taa = false;
     std::unique_ptr<Fsr4Upscaler> fsr4;
@@ -381,6 +396,7 @@ private:
     vk::UniqueDescriptorSetLayout reactive_desc_layout;
     vk::UniquePipelineLayout reactive_pipeline_layout;
     vk::UniquePipeline reactive_pipeline;
+    vk::UniquePipeline particle_mask_pipeline; ///< the same layout
     vk::UniqueDescriptorSetLayout merge_desc_layout;
     vk::UniquePipelineLayout merge_pipeline_layout;
     vk::UniquePipeline merge_pipeline;
@@ -415,7 +431,8 @@ private:
     vk::UniquePipeline fsr4_reactive_pipeline;
     /// bbport: FSR 4 takes no reactive mask: its output is blended with `color` (the frame it
     /// upscaled, render size, General layout, same colour space as the output) where the mask
-    /// marks blended effects (fsr4_reactive.comp). Recorded after FSR 4 into `cmdbuf`.
+    /// marks blended effects (fsr4_reactive.comp). Recorded after FSR 4 into `cmdbuf`. With the
+    /// particle mask it follows TAA too.
     void RecordFsr4Reactive(vk::CommandBuffer cmdbuf, vk::ImageView color, u32 w, u32 h, u32 ow,
                             u32 oh);
     // ExtraSharpen: a copy of the upscaled frame (RCAS reads neighbours) and the target views.

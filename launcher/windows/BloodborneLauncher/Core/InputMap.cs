@@ -1,10 +1,6 @@
 using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
-#if AVALONIA
-using Avalonia.Input;
-#else
 using System.Windows.Input;
-#endif
 
 namespace BloodborneLauncher.Core
 {
@@ -20,7 +16,12 @@ namespace BloodborneLauncher.Core
             new("move_right", L.T("Move right"), L.T("Movement"), "", "D", "Left stick"),
             new("walk", L.T("Walk"), L.T("Movement"), L.T("Hold with the movement keys"), "Left Alt", null),
             new("roll", L.T("Dodge / sprint"), L.T("Movement"), L.T("Tap to dodge, hold to sprint"), "Space", "Circle"),
-            new("l3", L.T("Left stick click"), L.T("Movement"), "", "Left Ctrl", "L3"),
+            // Lantern 0.9.41: each of Circle's three moves on a key and a controller button of its own (bind.dodge,
+            // pad.dodge, ...; none by default: Circle does them). The engine makes each from Circle (pad_actions_rules.h).
+            new("dodge", L.T("Dodge"), L.T("Movement"), L.T("Dodges even while the sprint key is held"), "", "Circle"),
+            new("backstep", L.T("Backstep"), L.T("Movement"), L.T("Steps back at once, also while moving or sprinting"), "", "Circle"),
+            new("sprint", L.T("Sprint"), L.T("Movement"), L.T("Sprints at once while held, and never dodges"), "", "Circle"),
+            new("l3", L.T("Left stick click"), L.T("Movement"), L.T("Jumps while sprinting when Jump on L3 is on"), "Left Ctrl", "L3"),
             new("attack", L.T("Attack"), L.T("Combat"), L.T("With the strong modifier held: strong attack"), "Mouse1", "R1"),
             new("strong_attack", L.T("Strong attack"), L.T("Combat"), L.T("Hold to charge"), "V", "R2"),
             new("strong_modifier", L.T("Strong attack modifier"), L.T("Combat"), L.T("Held with Attack"), "Left Shift", null),
@@ -34,6 +35,20 @@ namespace BloodborneLauncher.Core
             new("switch_right", L.T("Switch right weapon"), L.T("Items"), "", "Right", "D-pad right"),
             new("switch_left", L.T("Switch left weapon"), L.T("Items"), "", "Left", "D-pad left"),
             new("dpad_up", L.T("D-pad up"), L.T("Items"), "", "Up", "D-pad up"),
+            // Nightwatch: a quick item slot or a personal effect on a key and a controller button of its own
+            // (bind. / pad. quick_item_1 .., personal_effect_1 ..; none by default; the engine's input/item_keys.cpp).
+            new("quick_item_1", L.F($"Quick item {1}"), L.T("Items"), L.T("Selects this quick item slot"), "", null),
+            new("quick_item_2", L.F($"Quick item {2}"), L.T("Items"), L.T("Selects this quick item slot"), "", null),
+            new("quick_item_3", L.F($"Quick item {3}"), L.T("Items"), L.T("Selects this quick item slot"), "", null),
+            new("quick_item_4", L.F($"Quick item {4}"), L.T("Items"), L.T("Selects this quick item slot"), "", null),
+            new("quick_item_5", L.F($"Quick item {5}"), L.T("Items"), L.T("Selects this quick item slot"), "", null),
+            new("quick_item_6", L.F($"Quick item {6}"), L.T("Items"), L.T("Selects this quick item slot"), "", null),
+            new("personal_effect_1", L.F($"Personal effect {1}"), L.T("Items"), L.T("Uses the item in this slot, as the menu does"), "", null),
+            new("personal_effect_2", L.F($"Personal effect {2}"), L.T("Items"), L.T("Uses the item in this slot, as the menu does"), "", null),
+            new("personal_effect_3", L.F($"Personal effect {3}"), L.T("Items"), L.T("Uses the item in this slot, as the menu does"), "", null),
+            new("personal_effect_4", L.F($"Personal effect {4}"), L.T("Items"), L.T("Uses the item in this slot, as the menu does"), "", null),
+            new("personal_effect_5", L.F($"Personal effect {5}"), L.T("Items"), L.T("Uses the item in this slot, as the menu does"), "", null),
+            new("personal_effect_6", L.F($"Personal effect {6}"), L.T("Items"), L.T("Uses the item in this slot, as the menu does"), "", null),
             new("gestures", L.T("Gestures"), L.T("Menus"), "", "G", "Touchpad (left)"),
             new("personal_effects", L.T("Personal effects"), L.T("Menus"), "", "T", "Touchpad (right)"),
             new("menu", L.T("Menu"), L.T("Menus"), "", "Escape", "Options"),
@@ -54,10 +69,12 @@ namespace BloodborneLauncher.Core
             new("map", L.T("Map"), L.T("Menus"), L.T("Open and close the map"), "M", "Hold Options"),
         };
 
-        public static readonly Dictionary<string, string> Reserved = new(StringComparer.OrdinalIgnoreCase)
-        {
-            ["Insert"] = "Insert opens the port's settings menu",
-        };
+        /// <summary>Keys the port keeps for its in-game menu: Insert always, and the one picked as bbport.ini menu_key.</summary>
+        public static bool IsReserved(string name, string menuKey) =>
+            name.Equals("Insert", StringComparison.OrdinalIgnoreCase) ||
+            (menuKey.Length > 0 && name.Equals(menuKey.Replace(" ", ""), StringComparison.OrdinalIgnoreCase));
+
+        public static string ReservedText(string name) => L.F($"{name} opens the port's settings menu");
 
         public static readonly string[] MouseTokens = { "Mouse1", "Mouse2", "Mouse3", "Mouse4", "Mouse5", "WheelUp", "WheelDown" };
 
@@ -280,9 +297,6 @@ namespace BloodborneLauncher.Core
 
         public static List<Pad> Detect()
         {
-#if AVALONIA
-            if (!OperatingSystem.IsWindows()) return DetectLinux();
-#endif
             var pads = new List<Pad>();
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var path in HidPaths())
@@ -304,31 +318,6 @@ namespace BloodborneLauncher.Core
             return pads;
         }
 
-#if AVALONIA
-        private static List<Pad> DetectLinux()
-        {
-            var pads = new List<Pad>();
-            try
-            {
-                var text = File.ReadAllText("/proc/bus/input/devices");
-                foreach (var block in text.Split("\n\n", StringSplitOptions.RemoveEmptyEntries))
-                {
-                    if (!Regex.IsMatch(block, @"^H: Handlers=.*\bjs\d+", RegexOptions.Multiline)) continue;
-                    var id = Regex.Match(block, @"^I: Bus=([0-9a-f]{4}) Vendor=([0-9a-f]{4}) Product=([0-9a-f]{4})", RegexOptions.Multiline | RegexOptions.IgnoreCase);
-                    var own = Regex.Match(block, "^N: Name=\"(.*)\"", RegexOptions.Multiline).Groups[1].Value;
-                    var name = id.Success && Known.TryGetValue((Convert.ToInt32(id.Groups[2].Value, 16), Convert.ToInt32(id.Groups[3].Value, 16)), out var known)
-                        ? known
-                        : own.Length > 0 ? own : L.T("Game controller");
-                    pads.Add(new Pad(name, id.Success && id.Groups[1].Value == "0005"));
-                }
-            }
-            catch
-            {
-            }
-            return pads;
-        }
-
-#endif
 
         [StructLayout(LayoutKind.Sequential)]
         private struct HidCaps

@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "runtime.h"
+#include "dcx_check.h"
 #include "../gpu/bbnet.h"
 #include "save_policy.h"
 #include "runtime_savecommit.h"
@@ -44,8 +45,9 @@ _Static_assert(sizeof(GuestStat)==120,"FreeBSD stat layout");
 
 typedef struct { char *names; size_t count, *offsets; unsigned char *types; } Listing;
 /* opened_ns/loader: a game file a resource loader thread opened (streaming statistics).
- * commit/temp/dirty: a save file written through its copy (open_for_commit). */
-typedef struct { int used, host, dirty; Listing *dir; size_t position; uint64_t opened_ns; int loader; char path[512]; char *commit, *temp; } File;
+ * commit/temp/dirty: a save file written through its copy (open_for_commit); failed: the errno of the first write to
+ * that copy that failed or stopped short (it never replaces the save then). */
+typedef struct { int used, host, dirty, failed; Listing *dir; size_t position; uint64_t opened_ns; int loader; char path[512]; char *commit, *temp; } File;
 typedef struct { char guest[64]; char host[512]; } Mount;
 static File files[MAX_FILES];
 static Mount mounts[MAX_MOUNTS];
@@ -225,8 +227,12 @@ void runtime_file_configure(const char *app0,const char *user) {
  * /app0 or /hostapp with the guest path after the mount ("/dvdroot_ps4/chr/x.dcx") and the host path made for it; it
  * may rewrite the host path to the converted file. */
 int (*runtime_file_redirect)(const char *rest,char *host,size_t size)=NULL;
-/* Resolve a guest path to a host path; returns 0 or a host errno. */
-static int translate(const char *guest,char *out,size_t size) {
+/* The converted copy of this file is damaged (a path of the game's): 1 = it was in use and is dropped, so the next open
+ * finds the original; 0 = the original (or a mod's file) was read. Once per file. */
+int (*runtime_file_redirect_drop)(const char *name)=NULL;
+/* Resolve a guest path to a host path; returns 0 or a host errno. *converted: it is a converted copy. */
+static int translate_to(const char *guest,char *out,size_t size,int *converted) {
+    *converted=0;
     if (!guest || !*guest) return ENOENT;
     char buffer[1024];
     if (guest[0]!='/') snprintf(buffer,sizeof(buffer),"/app0/%s",guest);
@@ -247,10 +253,11 @@ static int translate(const char *guest,char *out,size_t size) {
     if (!m) result=ENOENT;
     else if ((size_t)snprintf(out,size,"%s%s",m->host,buffer+best)>=size) result=ENAMETOOLONG;
     host_unlock(&lock);
-    if (result==0 && on_app0 && runtime_file_redirect) runtime_file_redirect(buffer+best,out,size); /* visy 0.8.1 zstd081 */
+    if (result==0 && on_app0 && runtime_file_redirect) *converted=runtime_file_redirect(buffer+best,out,size); /* visy 0.8.1 zstd081 */
     if (result==ENOENT) fprintf(stderr,"Runtime: no mount for guest path %s\n",guest);
     return result;
 }
+static int translate(const char *guest,char *out,size_t size) { int converted; return translate_to(guest,out,size,&converted); }
 static int host_flags(int flags) {
     int r;
     switch (flags&3) { case 0: r=O_RDONLY; break; case 1: r=O_WRONLY; break; default: r=O_RDWR; }
@@ -366,7 +373,7 @@ static void note_damaged(const char *guest,int64_t size,int64_t offset) {
     host_unlock(&lock);
     if (seen==1) {
         if (size==0)
-            printf("Game files: %s is empty (0 bytes): the game copy is incomplete. An area that needs this file loads "
+            printf("Game files: %s is empty (or holds only zeros): the game copy is incomplete. An area that needs this file loads "
                    "without it or never finishes loading. Copy the game again from your dump (base game plus the 1.09 "
                    "update).\n",guest);
         else
@@ -378,6 +385,101 @@ static void note_damaged(const char *guest,int64_t size,int64_t offset) {
         printf("Game files: the game keeps reopening %s (%s, %u times): this load never finishes (an endless loading "
                "screen). Copy the game again from your dump (base game plus the 1.09 update).\n",
                guest,size==0 ? "empty" : "cut short",seen);
+}
+/* A damaged packed file, by its path of the game's (at its open here, or while it unpacks: bbport_load_speed.cpp). The game
+ * takes files out of its queues in order, so one that never finishes holds back every file behind it. One that is only
+ * picture (dcx_check.h) is left out: 1 returned, and the overlay says so once per file (runtime_file_skipped). For any
+ * other the load stops where it is: 0 returned, and the overlay's note names the file (runtime_file_damaged). Each
+ * file is named once in the log. Any thread. */
+static char skipped[DAMAGED_MAX][64];
+static unsigned skipped_count;
+static char noted_names[DAMAGED_MAX][160];
+static unsigned noted_count;
+static int stuck_certain;
+int runtime_file_note_damaged(const char *name,const char *what) {
+    const int without=dcx_picture_only(name);
+    int first=0,full=0;
+    host_lock(&lock);
+    unsigned i=0;
+    while (i<noted_count && strncmp(noted_names[i],name,sizeof(noted_names[0])-1)) ++i;
+    if (i==noted_count) {
+        if ((full=noted_count==DAMAGED_MAX)==0) {
+            snprintf(noted_names[noted_count++],sizeof(noted_names[0]),"%s",name);
+            first=1;
+            if (without) {
+                const char *base=strrchr(name,'/');
+                snprintf(skipped[skipped_count],sizeof(skipped[0]),"%s",base ? base+1 : name);
+                __atomic_store_n(&skipped_count,skipped_count+1,__ATOMIC_RELEASE);
+            }
+        }
+        if (!without && !stuck_noted) {
+            snprintf(stuck_path,sizeof(stuck_path),"%s",name);
+            __atomic_store_n(&stuck_certain,1,__ATOMIC_RELAXED);
+            __atomic_store_n(&stuck_noted,1,__ATOMIC_RELEASE);
+            first=1;
+        }
+    }
+    host_unlock(&lock);
+    static int more;
+    if (first && without)
+        printf("Game files: %s %s: it is damaged. The game goes on without this file, so something may look wrong or be "
+               "missing. Copy the game again from your dump (base game plus the 1.09 update), or the mod that brings the "
+               "file. (A note on the screen names it.)\n",name,what);
+    else if (first)
+        printf("Game files: %s %s: it is damaged, and the game cannot safely go on without it, so this load never finishes. "
+               "Quit the game and copy it again from your dump (base game plus the 1.09 update), or the mod that brings the "
+               "file. (A note on the screen names it.)\n",name,what);
+    else if (full && !__atomic_exchange_n(&more,1,__ATOMIC_RELAXED))
+        printf("Game files: more than %d files are damaged; the others are not named\n",DAMAGED_MAX);
+    if (first || full) fflush(stdout);
+    return without;
+}
+/* The names of the files left out so far, in order; NULL past the last. */
+const char *runtime_file_skipped(unsigned i) { return i<__atomic_load_n(&skipped_count,__ATOMIC_ACQUIRE) ? skipped[i] : NULL; }
+/* runtime_file_damaged's file is known to hold its load for ever (not only seen again and again). */
+int runtime_file_damaged_certain(void) { return __atomic_load_n(&stuck_certain,__ATOMIC_RELAXED); }
+/* Set by the loader hooks (bbport_load_speed.cpp): whether these packed bytes unpack to the full size after all. */
+int (*runtime_dcx_unpacks)(const uint8_t *packed,size_t size,uint32_t unpacked);
+/* A mod's tool may have written a wrong packed size into a file that is whole: only one that really ends early counts. */
+static int dcx_whole_after_all(const uint8_t *header,int host,int64_t size) {
+    if (!runtime_dcx_unpacks || size<=DCX_HEADER) return 0;
+    const size_t n=(size_t)(size-DCX_HEADER);
+    uint8_t *packed=malloc(n);
+    if (!packed) return 0;
+    const uint32_t unpacked=((uint32_t)header[0x1c]<<24)|((uint32_t)header[0x1d]<<16)|((uint32_t)header[0x1e]<<8)|header[0x1f];
+    size_t got=0;
+    for (int64_t r;got<n && (r=pread(host,packed+got,n-got,DCX_HEADER+(int64_t)got))>0;) got+=(size_t)r;
+    const int whole=got==n && runtime_dcx_unpacks(packed,n,unpacked);
+    free(packed);
+    return whole;
+}
+/* A .dcx the game opens, looked at by its first 0x4c bytes: 0 = open it, 1 = open it as a missing file (the game knows
+ * those and goes on), -1 = the converted copy of it is damaged and was dropped: open again, which finds the original.
+ * BB_DCX_CHECK=0: opened as it is. */
+static int dcx_damaged(const char *guest,int host,int64_t size,int converted) {
+    static int on=-1;
+    if (on<0) { const char *e=getenv("BB_DCX_CHECK"); on=!(e && e[0]=='0'); }
+    if (!on || !dcx_name(guest) || strncmp(guest,"/app0/dvdroot_ps4/",18)) return 0;
+    uint8_t header[DCX_HEADER]={0};
+    const int64_t n=size>0 ? pread(host,header,sizeof(header),0) : 0;
+    if (n<0) return 0;
+    /* A converted copy with anything but a packed file's header: the original (the game would never finish loading it). */
+    if (converted && n==(int64_t)sizeof(header) && !dcx_converted_whole(header,(size_t)n,size) &&
+        runtime_file_redirect_drop && runtime_file_redirect_drop(guest)) return -1;
+    const int state=dcx_state(header,(size_t)n,size);
+    if (state==DCX_FINE || (state==DCX_SHORT && dcx_whole_after_all(header,host,size))) return 0;
+    if (runtime_file_redirect_drop && runtime_file_redirect_drop(guest)) return -1;
+    char what[96];
+    if (state==DCX_EMPTY) snprintf(what,sizeof(what),"is empty (0 bytes)");
+    else if (state==DCX_ZEROS) snprintf(what,sizeof(what),"holds no data (it starts with zeros)");
+    else {
+        const int64_t want=dcx_length(header,(size_t)n);
+        snprintf(what,sizeof(what),"is cut short (%lld of %lld bytes)",(long long)size,(long long)(want ? want : DCX_HEADER));
+    }
+    if (dcx_picture_only(guest) || state==DCX_SHORT) return runtime_file_note_damaged(guest,what);
+    /* The game only skips some empty files: note_damaged waits until one is opened again and again. */
+    if (state==DCX_ZEROS) note_damaged(guest,0,0);
+    return 0;
 }
 /* The damaged game file the game keeps reopening (guest path; its load never finishes), or NULL. Any thread. */
 const char *runtime_file_damaged(void) { return __atomic_load_n(&stuck_noted,__ATOMIC_ACQUIRE) ? stuck_path : NULL; }
@@ -415,18 +517,21 @@ static int copy_contents(int from,int to) {
         for (ssize_t done=0; done<n;) {
             ssize_t w=write(to,buffer+done,(size_t)(n-done));
             if (w<0 && errno==EINTR) continue;
-            if (w<0) return -1;
+            if (w<=0) return -1;
             done+=w;
         }
     }
 }
 /* A save file open for writing is its copy to the operations by path too (the game stats the
  * file it is writing, which may not exist yet: it renames the old one to its backup first). */
-static void current_copy(char *path,size_t size,int write) {
+static int current_copy(char *path,size_t size,int write) { /* the copy's descriptor, or -1 */
+    int fd=-1;
+    runtime_savecommit_wait_file(path); /* closed a moment ago and still being committed in the background */
     host_lock(&lock);
     for (int i=3;i<MAX_FILES;++i)
-        if (files[i].used && files[i].commit && !strcmp(files[i].commit,path)) { snprintf(path,size,"%s",files[i].temp); files[i].dirty|=write; break; }
+        if (files[i].used && files[i].commit && !strcmp(files[i].commit,path)) { snprintf(path,size,"%s",files[i].temp); files[i].dirty|=write; fd=i; break; }
     host_unlock(&lock);
+    return fd;
 }
 /* Returns the descriptor of the copy, or -(errno). */
 static int open_for_commit(const char *path,const char *source,int flags,int mode,char **commit,char **temp) {
@@ -447,7 +552,7 @@ static int open_for_commit(const char *path,const char *source,int flags,int mod
         if (in<0 || copy_contents(in,out)) e=errno ? errno : EIO;
         if (in>=0) close(in);
     }
-    if (out>=0) close(out);
+    if (out>=0 && close(out) && !e) e=errno ? errno : EIO;
     int host=e ? -1 : open_host(t,hf&~(O_CREAT|O_EXCL|O_TRUNC),0,1);
     if (host<0) {
         if (!e) e=errno;
@@ -469,8 +574,17 @@ static void sync_directory(const char *file) {
     int d=open(dir,O_RDONLY|O_DIRECTORY|O_CLOEXEC);
     if (d>=0) { fsync(d); close(d); }
 }
+static int not_replaced(const File *f,int e) {
+    fprintf(stderr,"Runtime: save file %s not replaced (%s); the old one is kept\n",f->path,strerror(e));
+    unlink(f->temp);
+    return -e;
+}
+/* On an error the good save stays: under its own name, or as backupNNNN when the game renamed it there before it wrote
+ * (it does so for every save, looks only at the writes' results, not at the close's, and reads backupNNNN when
+ * userdataNNNN is missing: 0x2842B80, 0x283FF80). Its next save finds no userdataNNNN to rename and keeps that backup. */
 static int commit_file(const File *f) {
     if (!f->dirty) { close(f->host); unlink(f->temp); return 0; } /* opened for writing, not written */
+    if (f->failed) { close(f->host); return not_replaced(f,f->failed); } /* part of the save is missing in the copy */
     if (runtime_savecommit_enabled()) {
         static int configured;
         if (!configured) {
@@ -489,17 +603,13 @@ static int commit_file(const File *f) {
     uint64_t t1=host_monotonic_ns();
     slow_io_note("commit: flush to disk",f->commit,t0,t1);
     /* A party guest's character save written in the host's world keeps the own world's state. */
-    if (!e) runtime_savepolicy_world_fix_file(f->temp,f->commit);
+    if (!e && runtime_savepolicy_world_fix_file(f->temp,f->commit)==WORLD_FIX_BROKEN) e=EIO; /* the copy is half rewritten */
     uint64_t t2=host_monotonic_ns();
     slow_io_note("commit: party world fix",f->commit,t1,t2);
     if (!e && rename(f->temp,f->commit)) e=errno;
     uint64_t t3=host_monotonic_ns();
     slow_io_note("commit: rename",f->commit,t2,t3);
-    if (e) {
-        fprintf(stderr,"Runtime: save file %s not replaced (%s); the old one is kept\n",f->path,strerror(e));
-        unlink(f->temp);
-        return -e;
-    }
+    if (e) return not_replaced(f,e);
     sync_directory(f->commit);
     return 0;
 }
@@ -754,11 +864,23 @@ static void rando_note(const char *guest,uint64_t at_ns) {
     if (__atomic_fetch_add(&lines,1,__ATOMIC_RELAXED)<MAX_LINES)
         printf("[rando] %.1f s load %s (last map file %s)\n",s,chr,runtime_rando_map[0] ? runtime_rando_map : "none");
 }
+/* An open that failed for another reason than "not found" (no access, held by another program, too many files): the game
+ * asks for such a file again and again and says nothing. The first 16 are named. */
+static void note_open_failure(const char *guest,int error) {
+    static unsigned noted;
+    const unsigned n=__atomic_fetch_add(&noted,1,__ATOMIC_RELAXED);
+    if (n<16) {
+        printf("Runtime: open(%s) failed: %s (error %d)%s\n",guest,strerror(error),error,
+               n==15 ? "; further ones are not named" : "");
+        fflush(stdout);
+    }
+}
 static int64_t do_open(const char *guest,int flags,int mode) {
     if (game_path(guest) && (flags & (3|0x8|0x200|0x400|0x800))) return -EROFS;
     char path[1024];
-    int e=translate(guest,path,sizeof(path));
-    if (e) return -e;
+    int converted=0;
+    int e=translate_to(guest,path,sizeof(path),&converted);
+    if (e) { if (e!=ENOENT) note_open_failure(guest,e); return -e; }
     char current[1024], *commit=NULL, *temp=NULL;
     snprintf(current,sizeof(current),"%s",path);
     if (save_path(guest)) current_copy(current,sizeof(current),0);
@@ -793,10 +915,16 @@ static int64_t do_open(const char *guest,int flags,int mode) {
     if (host<0) {
         e=errno;
         if (e==ENOENT) { ++missing; printf("Runtime: open(%s) -> not found\n",guest); }
+        else if (e!=EEXIST) note_open_failure(guest,e);
         return -e;
     }
     if (!host_fstat(host,&s)) {
         if (S_ISDIR(s.st_mode)) dir=list_directory(path);
+        else if (game_read && (e=dcx_damaged(guest,host,(int64_t)s.st_size,converted))) {
+            close(host);
+            if (e<0) return do_open(guest,flags,mode);
+            ++missing; return -ENOENT;
+        }
         else if (game_read && s.st_size==0) note_damaged(guest,0,0);
     }
     }
@@ -808,7 +936,7 @@ static int64_t do_open(const char *guest,int flags,int mode) {
     host_lock(&lock);
     int fd=-1;
     for (int i=3;i<MAX_FILES;++i) if (!files[i].used) { fd=i; break; }
-    if (fd<0) { host_unlock(&lock); if (host>=0) close(host); free_listing(dir); if (temp) unlink(temp); free(commit); free(temp); return -EMFILE; }
+    if (fd<0) { host_unlock(&lock); if (host>=0) close(host); free_listing(dir); if (temp) unlink(temp); free(commit); free(temp); note_open_failure(guest,EMFILE); return -EMFILE; }
     files[fd]=(File){.used=1,.host=host,.dir=dir,.opened_ns=open_start,.loader=loader && !dir,.commit=commit,.temp=temp,.dirty=!!dirty_on_open};
     snprintf(files[fd].path,sizeof(files[fd].path),"%s",guest);
     ++opens;
@@ -877,6 +1005,10 @@ static int host_fd_written(int fd) {
     if (!f->dirty && save_trace() && save_path(f->path)) printf("Save trace: first write to fd %d (%s)\n",fd,f->path);
     f->dirty=1;
     return f->host;
+}
+static void write_failed(int fd,int error) {
+    File *f=get(fd);
+    if (f && f->temp && !f->failed) f->failed=error ? error : EIO;
 }
 /* The GPU side is told of the write first (runtime_memory_note_write: its tracking unprotects the
  * range). Pages protected again meanwhile would make the kernel's copy fail with EFAULT instead
@@ -998,6 +1130,7 @@ static int64_t do_write(int fd,const void *buffer,uint64_t size) {
     ssize_t n=write(h,buffer,size);
     int e=errno;
     offset_unlock(fd,held);
+    if (n<0 || (uint64_t)n!=size) write_failed(fd,n<0 ? e : ENOSPC);
     if (n<0) return -e;
     __atomic_add_fetch(&writes,1,__ATOMIC_RELAXED);
     return n;
@@ -1009,6 +1142,7 @@ static int64_t do_pwrite(int fd,const void *buffer,uint64_t size,int64_t offset)
     ssize_t n=pwrite(h,buffer,size,offset);
     int e=errno;
     offset_unlock(fd,held);
+    if (n<0 || (uint64_t)n!=size) write_failed(fd,n<0 ? e : ENOSPC);
     return n<0 ? -e : n;
 }
 static int64_t do_lseek(int fd,int64_t offset,int whence) {
@@ -1080,6 +1214,7 @@ static int64_t path_op(const char *guest,int op,int mode) {
     char path[1024];
     int e=translate(guest,path,sizeof(path));
     if (e) return -e;
+    if (save_path(guest)) runtime_savecommit_wait_dir(path);
     int r= op==0 ? mkdir(path,mode ? mode : 0755) : op==1 ? rmdir(path) : unlink(path);
     if (!r && save_path(guest)) save_changed();
     return r ? -errno : 0;
@@ -1090,6 +1225,8 @@ static int64_t do_rename(const char *from,const char *to) {
     int e=translate(from,a,sizeof(a));
     if (!e) e=translate(to,b,sizeof(b));
     if (e) return -e;
+    if (save_path(from)) runtime_savecommit_wait_dir(a);
+    if (save_path(to)) runtime_savecommit_wait_dir(b);
     uint64_t t0=host_monotonic_ns();
     int result=rename(a,b) ? -errno : 0;
     if (save_path(from) || save_path(to)) slow_io_note("rename",a,t0,host_monotonic_ns());
@@ -1099,17 +1236,31 @@ static int64_t do_rename(const char *from,const char *to) {
 static int64_t do_ftruncate(int fd,int64_t length) {
     int h=host_fd_written(fd);
     if (h<0) return -EBADF;
-    return ftruncate(h,length) ? -errno : 0;
+    if (!ftruncate(h,length)) return 0;
+    const int e=errno;
+    write_failed(fd,e);
+    return -e;
 }
 static int64_t do_truncate(const char *guest,int64_t length) {
     if (game_path(guest)) return -EROFS;
     char path[1024];
     int e=translate(guest,path,sizeof(path));
     if (e) return -e;
-    if (save_path(guest)) { current_copy(path,sizeof(path),1); save_changed(); }
-    return truncate(path,length) ? -errno : 0;
+    int copy=-1;
+    if (save_path(guest)) { copy=current_copy(path,sizeof(path),1); save_changed(); }
+    if (!truncate(path,length)) return 0;
+    e=errno;
+    if (copy>=0) write_failed(copy,e);
+    return -e;
 }
-static int64_t do_fsync(int fd) { int h=host_fd(fd); if (h<0) return -EBADF; return fsync(h) ? -errno : 0; }
+static int64_t do_fsync(int fd) {
+    int h=host_fd(fd);
+    if (h<0) return -EBADF;
+    if (!fsync(h)) return 0;
+    const int e=errno;
+    write_failed(fd,e);
+    return -e;
+}
 static int64_t do_access(const char *guest,int mode) {
     char path[1024];
     int e=translate(guest,path,sizeof(path));

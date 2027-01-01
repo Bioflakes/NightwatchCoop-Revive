@@ -22,6 +22,7 @@
 #include <set>
 #include <random>
 #include <chrono>
+#include <condition_variable>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -29,6 +30,7 @@
 #include <functional>
 #include <mutex>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -713,6 +715,50 @@ static void test_party() {
                 hr.rejoined.load(), hr.left_kept.load(), hr.left_released.load(), hr.rosters.load());
 }
 
+// Leave and the game's exit stop the link at the same time (runtime_leave, runtime_shutdown): both return, and only one
+// of them joins the threads. A callback that is still running keeps the callback thread, so both get as far as the join.
+static void test_two_stops() {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool blocked = false, release = false;
+    std::atomic<int> entered{0}, returned{0}, failed{0};
+    LinkCallbacks cb;
+    cb.on_log = [&](const std::string&) {
+        std::unique_lock<std::mutex> lk(mu);
+        blocked = true;
+        cv.notify_all();
+        cv.wait(lk, [&] { return release; });
+    };
+    PartyLink link(base_cfg("Host", "pw"), cb);
+    std::string err;
+    CHECK(link.start_host(&err));
+    {
+        std::unique_lock<std::mutex> lk(mu);
+        CHECK(cv.wait_for(lk, std::chrono::seconds(5), [&] { return blocked; }));
+    }
+    std::vector<std::thread> stops;
+    for (int i = 0; i < 2; ++i)
+        stops.emplace_back([&] {
+            ++entered;
+            try {
+                link.stop(true);
+            } catch (const std::system_error&) {  // a thread joined twice
+                ++failed;
+            }
+            ++returned;
+        });
+    while (entered < 2) std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));  // both are at the join (nothing outside shows it)
+    CHECK(returned == 0);
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        release = true;
+    }
+    cv.notify_all();
+    for (auto& t : stops) t.join();
+    CHECK(returned == 2 && failed == 0 && link.state() == LinkState::Stopped);
+}
+
 static void test_max_players_two() {
     LinkCallbacks none;
     LinkConfig hc = base_cfg("Host", "");
@@ -1083,6 +1129,9 @@ static void test_identity() {
         CHECK(host_world_hook_name("story capture (EMEVD bank 2002 handler)"));
         CHECK(host_world_hook_name("hifps: water wakes update"));  // presentation fixes are not part of the party identity
         CHECK(host_world_hook_name("load speed: inflate"));  // load speed hooks change no game state
+        CHECK(host_world_hook_name("pool guard: walk"));  // this PC's graphics memory
+        CHECK(host_world_hook_name("nav faces: faces") && host_world_hook_name("nav faces: data"));  // BB_NAV_FACES
+        CHECK(host_world_hook_name("glyph screen: OK on the search bar @+0x1ba80f0"));  // this PC's menu
         CHECK(!host_world_hook_name("travel funnel (SessionWorldTransition)"));
         CHECK(!host_world_hook_name("lamp multiplayer gate +0x49 (party lamps)"));
         // 0.7.8: a known option is named in plain words with both values.
@@ -2223,6 +2272,8 @@ int main() {
     test_host_options();
     std::printf("loopback party\n");
     test_party();
+    std::printf("two stops at once\n");
+    test_two_stops();
     std::printf("host secret across launches, new party code\n");
     test_host_secret_reuse();
     test_new_code_live();

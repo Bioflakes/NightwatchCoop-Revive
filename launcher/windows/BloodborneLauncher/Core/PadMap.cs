@@ -53,6 +53,17 @@ namespace BloodborneLauncher.Core
             ["menu_confirm"] = "", ["menu_back"] = "",
             // The map: held when the button is the game's too (Options here), else a press.
             ["map"] = "start",
+            // Dodge / Backstep / Sprint on buttons of their own (Lantern 0.9.43); none: Circle does them.
+            ["dodge"] = "", ["backstep"] = "", ["sprint"] = "",
+            // Quick items 1-6 and personal effects 1-6 on buttons of their own; none by default.
+            ["quick_item_1"] = "", ["quick_item_2"] = "", ["quick_item_3"] = "", ["quick_item_4"] = "", ["quick_item_5"] = "", ["quick_item_6"] = "",
+            ["personal_effect_1"] = "", ["personal_effect_2"] = "", ["personal_effect_3"] = "", ["personal_effect_4"] = "", ["personal_effect_5"] = "", ["personal_effect_6"] = "",
+        };
+
+        /// <summary>Actions whose controller input is their own, not the game button in their Pad label.</summary>
+        private static readonly Dictionary<string, string> InputOfName = new()
+        {
+            ["dodge"] = "dodge", ["backstep"] = "backstep", ["sprint"] = "sprint",
         };
 
         public static IEnumerable<string> Inputs => Defaults.Keys;
@@ -72,11 +83,27 @@ namespace BloodborneLauncher.Core
         public static bool MapButtonShared(IniFile ini)
         {
             var map = Get(ini, "map");
-            return Inputs.Any(i => !IsMap(i) && !IsMenu(i) && i is not ("ping" or "gather") && Get(ini, i).Intersect(map).Any());
+            return Inputs.Any(i => !IsMap(i) && !IsMenu(i) && !IsSplit(i) && !IsItem(i) && i is not ("ping" or "gather") && Get(ini, i).Intersect(map).Any());
         }
 
         public static string? InputFor(ControlDef control) =>
-            control.Pad != null && InputOfLabel.TryGetValue(control.Pad, out var input) ? input : null;
+            InputOfName.TryGetValue(control.Name, out var own) ? own
+            : IsItem(control.Name) ? control.Name
+            : control.Pad != null && InputOfLabel.TryGetValue(control.Pad, out var input) ? input : null;
+
+        /// <summary>Dodge, Backstep or Sprint: one of Circle's moves on a button of its own (made from Circle).</summary>
+        public static bool IsSplit(string input) => InputOfName.ContainsValue(input);
+
+        /// <summary>A quick item slot or a personal effect (pad.quick_item_1, pad.personal_effect_1 ...): no game button's.</summary>
+        public static bool IsItem(string input) =>
+            input.StartsWith("quick_item_", StringComparison.Ordinal) || input.StartsWith("personal_effect_", StringComparison.Ordinal);
+
+        public static string SplitTip(string input) => input switch
+        {
+            "dodge" => L.T("A controller button of its own for Dodge, like the keyboard key: it taps Circle for one game frame, also out of a sprint. Not set: Circle (Dodge / sprint) does it. Needs PC controls on. Click, then press a button on the pad."),
+            "backstep" => L.T("A controller button of its own for Backstep, like the keyboard key: it taps Circle with the left stick let go, so the hunter steps back at once. Not set: Circle (Dodge / sprint) does it. Needs PC controls on. Click, then press a button on the pad."),
+            _ => L.T("A controller button of its own for Sprint, like the keyboard key: it sprints at once without the game's 0.4 s wait and never dodges, while held. Not set: Circle (Dodge / sprint) does it. Needs PC controls on. Click, then press a button on the pad."),
+        };
 
         private static string Key(string input) => "pad." + input;
 

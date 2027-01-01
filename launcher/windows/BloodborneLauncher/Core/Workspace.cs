@@ -1,9 +1,5 @@
 ﻿using System.IO;
-#if AVALONIA
-using Avalonia.Threading;
-#else
 using System.Windows.Threading;
-#endif
 
 namespace BloodborneLauncher.Core
 {
@@ -43,6 +39,8 @@ namespace BloodborneLauncher.Core
         public event Action? OutputCleared;
         /// <summary>The port folder changed: pages that show paths or files reload.</summary>
         public event Action? PortChanged;
+        /// <summary>bbport.ini holds values someone else wrote (the game's menu): pages showing it are built again.</summary>
+        public event Action? IniChanged;
 
         private DispatcherTimer? _saveTimer;
         private DispatcherTimer? _playBackupTimer;
@@ -60,6 +58,11 @@ namespace BloodborneLauncher.Core
             SettingsFile.Warned -= OnSettingsWarned;
             SettingsFile.Warned += OnSettingsWarned;
             Settings.Load();
+            if (SeamlessSettings.MoveDiscoveryPort(Settings))
+            {
+                Log(L.F($"The party port was {PartyDiscovery.Port}, which is used to find parties on your network: it is {NetworkRoute.DefaultPort} now."), LogLevel.Warn);
+                SaveSoon();
+            }
             ResolvePort();
             MoveWorldSaves();
 
@@ -77,6 +80,8 @@ namespace BloodborneLauncher.Core
                     TrophiesChanged?.Invoke();
                 }
                 Announce(Trophies.Poll(readRunLog: !Game.Running));
+                if ((Paths.IsPortDir(Paths.PortDir) || Environment.GetEnvironmentVariable("BB_CONFIG") is { Length: > 0 }) && Ini.Reload())
+                    IniChanged?.Invoke();
             };
             _trophyTimer.Start();
 
@@ -485,18 +490,11 @@ namespace BloodborneLauncher.Core
 
         internal static void Dispatch(Action action)
         {
-#if AVALONIA
-            if (Dispatcher.UIThread.CheckAccess())
-                action();
-            else
-                Dispatcher.UIThread.Post(action);
-#else
             var dispatcher = System.Windows.Application.Current?.Dispatcher;
             if (dispatcher == null || dispatcher.CheckAccess())
                 action();
             else
                 dispatcher.BeginInvoke(action);
-#endif
         }
     }
 }

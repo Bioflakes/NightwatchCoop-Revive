@@ -1,12 +1,21 @@
 """One file's merge: DCX unwrap, the type by its content, BND4 per inner file (recursing), and the fallback to the later
 mod's whole file when a type cannot be merged."""
+import contextlib
 import hashlib
 import os
+import re
 import struct
+import threading
 import zlib
 
-from common import MergeError, containers
+from common import MergeError, containers, dcx_write
+from merge_ailist import merge_luagnl, merge_luainfo
+from merge_emevd import merge_emevd
+from merge_esd import merge_esd
+from merge_msb import merge_msb
 from merge_fmg import merge_fmg
+from merge_gparam import MAGIC as GPARAM, merge_gparam
+from merge_hkx import merge_hkx
 from merge_hks import merge_hks
 from merge_param import merge_param
 from merge_tae import merge_tae
@@ -14,43 +23,76 @@ from merge_tpf import merge_tpf
 
 # What each type counts in the MERGED line.
 UNIT = {"param": "rows", "fmg": "texts", "tpf": "textures", "tae": "animations", "hks": "functions",
-        "bnd": "inner files"}
+        "emevd": "events", "msb": "map records", "hkx": "Havok entries", "bnd": "inner files",
+        "luainfo": "AI goals", "luagnl": "AI names", "esd": "talk states",
+        "gparam": "light values"}
 
 
 def is_dcx(data):
     return data is not None and data[:4] == b"DCX\0"
 
 
+_kept = threading.local()
+
+
+@contextlib.contextmanager
+def keep_unpacked():
+    """While one file is merged, unpack() unpacks the same bytes object once: several steps look at each mod's file."""
+    _kept.files = {}
+    try:
+        yield
+    finally:
+        _kept.files = None
+
+
 def unpack(data):
     """(payload, DCX header or None). The engine reads a file under a .dcx name that is not DCX as it is."""
     if not is_dcx(data):
         return data, None
+    files = getattr(_kept, "files", None)
+    if files and id(data) in files:
+        return files[id(data)][1]
     try:
-        return containers.dcx_read(data)
+        found = containers.dcx_read(data)
     except (ValueError, struct.error, zlib.error) as error:
         raise MergeError("DCX cannot be unpacked: %s" % error)
+    if files is not None and len(data) > 1 << 20:
+        files[id(data)] = data, found  # `data` is held too, so its id stays its own
+    return found
 
 
 def kind_of(name, payload):
     low = name.lower()
+    if payload[:4] == b"EVD\0":
+        return "emevd"
+    if payload[:4] == b"MSB " and len(payload) >= 32:
+        return "msb"
     if payload[:4] == b"BND4":
         return "bnd"
     if payload[:4] == b"TPF\0":
         return "tpf"
     if payload[:4] == b"TAE ":
         return "tae"
+    if payload[:8] == GPARAM:
+        return "gparam"
+    if payload[:4] == b"fsSL" and re.search(r"\bt\d+\.esd$", low):  # chr\*.esd run other commands
+        return "esd"
     if low.endswith(".fmg"):
         return "fmg"
     if low.endswith(".param"):
         return "param"
+    if low.endswith(".hkx") and payload.startswith(bytes.fromhex("57e0e05710c0c010")):
+        return "hkx"
     if low.endswith(".hks"):
         return "hks"
+    if low.endswith((".luainfo", ".luagnl")):
+        return low.rsplit(".", 1)[1]
     return None
 
 
 WHY = {
     ".msb": "map layouts are not merged", ".emevd": "event scripts are not merged",
-    ".hkx": "Havok files are not merged", ".flver": "models are not merged", ".fxr": "effects are not merged",
+    ".hkx": "unsupported Havok file", ".flver": "models are not merged", ".fxr": "effects are not merged",
     ".lua": "compiled AI scripts are not merged", ".gfx": "menu files are not merged",
 }
 
@@ -106,10 +148,24 @@ def merge_payload(report, place, name, vanilla, mods, ctx, counts):
         # A damaged or unusual file can fail deep in a reader with a plain Python error: that file falls back to the
         # later mod's whole file (MergeError), the rest of the merge goes on.
         try:
-            if kind == "tpf":
+            if kind == "emevd":
+                data, taken = merge_emevd(vanilla, mods, report)
+            elif kind == "msb":
+                data, taken = merge_msb(vanilla, mods, report)
+            elif kind == "hkx":
+                data, taken = merge_hkx(place or name, vanilla, mods, report)
+            elif kind == "tpf":
                 data, taken = merge_tpf(place, vanilla, mods, report)
             elif kind == "tae":
                 data, taken = merge_tae(place, vanilla, mods, report)
+            elif kind == "luainfo":
+                data, taken = merge_luainfo(place, vanilla, mods, report)
+            elif kind == "luagnl":
+                data, taken = merge_luagnl(vanilla, mods)
+            elif kind == "esd":
+                data, taken = merge_esd(place, vanilla, mods, report)
+            elif kind == "gparam":
+                data, taken = merge_gparam(place, vanilla, mods, report)
             else:
                 data, taken = merge_hks(place, os.path.basename(name.replace("\\", "/")), vanilla, mods, report)
         except (ValueError, struct.error, IndexError, KeyError, UnicodeDecodeError, OverflowError) as error:
@@ -229,6 +285,8 @@ def _resolve(report, place, base_entry, values, ctx, counts):
     """The inner file of a BND4 after the mods that changed it (`values` [(mod, entry or None)])."""
     name = values[-1][1][2] if values[-1][1] is not None else base_entry[2]
     shown = _inner_name(base_entry[2] if base_entry else name)
+    if shown.lower().endswith(".hkx"):
+        shown = "\\".join(name.replace("/", "\\").split("\\")[-2:])
     if shown.lower().endswith(".param"):
         shown = shown[:-6]
     inner = (place + " " + shown).strip()
@@ -284,7 +342,7 @@ def merge_inner(report, place, name, vanilla, mods, ctx, counts):
         return mods[-1][1]
     counts["merged inner files"] = counts.get("merged inner files", 0) + 1
     header = base_header or next((h for _, (_, h) in reversed(payloads) if h), None)
-    return containers.dcx_write(merged, header) if header else merged
+    return dcx_write(merged, header) if header else merged
 
 
 def describe(counts):
@@ -294,10 +352,12 @@ def describe(counts):
     if files:
         merged = counts.get("merged inner files", 0)
         parts.append("%d inner file%s changed (%d merged by content)" % (files, "" if files == 1 else "s", merged))
-    for unit in ("rows", "texts", "textures", "animations", "functions"):
+    for unit in ("rows", "texts", "textures", "animations", "functions", "Havok entries", "events", "map records",
+                 "AI goals", "AI names", "talk states", "light values"):
         n = counts.get(unit, 0)
         if n:
-            parts.append("%d %s merged" % (n, unit[:-1] if n == 1 else unit))
+            singular = "Havok entry" if unit == "Havok entries" else unit[:-1]
+            parts.append("%d %s merged" % (n, singular if n == 1 else unit))
     return ", ".join(parts) or "nothing changed"
 
 

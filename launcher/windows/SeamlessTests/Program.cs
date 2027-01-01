@@ -5,6 +5,8 @@ using System.IO;
 // (no language: English, as the renderer has always drawn them).
 if ((args.Length == 2 || args.Length == 3) && args[0] == "--render-ui")
 {
+    // The pages turn the online features on: a dead address on this PC, so a test never signs in at the real server.
+    Environment.SetEnvironmentVariable("BB_ONLINE_SERVER", "http://127.0.0.1:9");
     if (args.Length == 3) Localization.Initialize(args[2]);
     UiRender.Check(args[1]);
     return;
@@ -21,6 +23,12 @@ if (args.Length == 1 && args[0] == "--lobby")
     LobbyTests.Run();
     return;
 }
+// --restart-cover [late]: the launcher's restart cover over two stand-in games off the screen (CoverCheck); --cover-game is
+// one of those games.
+if (args.Length is 1 or 2 && args[0] == "--restart-cover")
+    Environment.Exit(CoverCheck.Run(late: args.Length == 2 && args[1] == "late"));
+if (args.Length == 1 && args[0] == "--cover-game")
+    Environment.Exit(CoverCheck.Game());
 // --commands: the launcher -> game command channel's tests alone (CommandQueueTests).
 if (args.Length == 1 && args[0] == "--commands")
 {
@@ -287,6 +295,32 @@ Check(PadMap.First(padIni, "map") == "back" && PadMap.First(padIni, "triangle") 
 PadMap.Reset(padIni, "map");
 Check(padIni.Raw("pad.map") == null && PadMap.First(padIni, "map") == "start", "Restoring the map button left it off Start");
 Check(InputMap.Controls.Single(c => c.Name == "map").Default == "M", "The map's key is not M by default");
+// Dodge / Backstep / Sprint (Lantern 0.9.41 / 0.9.43): a key and a controller button of their own (bind.dodge,
+// pad.dodge; the engine's names), none by default; a button on one never reads as the map's shared game button.
+foreach (var name in new[] { "dodge", "backstep", "sprint" })
+{
+    var row = InputMap.Controls.Single(c => c.Name == name);
+    Check(row.Default == "" && PadMap.InputFor(row) == name && PadMap.IsSplit(name) && PadMap.First(padIni, name) == ""
+          && PadMap.IsDefault(padIni, name), $"The {name} row has no unbound key and controller input of its own");
+}
+Check(PadMap.InputFor(InputMap.Controls.Single(c => c.Name == "roll")) == "circle" && !PadMap.IsSplit("circle"), "Dodge / sprint is no longer Circle");
+var splitIni = new IniFile();
+PadMap.Assign(splitIni, "dodge", "paddle2");
+PadMap.Assign(splitIni, "map", "paddle2");
+Check(splitIni.Raw("pad.dodge") == "paddle2" && PadMap.First(splitIni, "circle") == "b" && !PadMap.MapButtonShared(splitIni),
+      "A Dodge button moved Circle, or reads as a game button shared with the map");
+// Quick items 1-6 and personal effects 1-6 (bind. / pad. quick_item_1 ..): a key and a controller button of their own,
+// none by default; a button on one never reads as the map's shared game button.
+foreach (var name in Enumerable.Range(1, 6).SelectMany(i => new[] { $"quick_item_{i}", $"personal_effect_{i}" }))
+{
+    var row = InputMap.Controls.Single(c => c.Name == name);
+    Check(row.Default == "" && row.Label.EndsWith(name[^1]) && PadMap.InputFor(row) == name && PadMap.IsItem(name) && !PadMap.IsSplit(name)
+          && PadMap.First(padIni, name) == "", $"The {name} row has no unbound key and controller input of its own");
+}
+var itemIni = new IniFile();
+PadMap.Assign(itemIni, "quick_item_2", "paddle3");
+PadMap.Assign(itemIni, "map", "paddle3");
+Check(itemIni.Raw("pad.quick_item_2") == "paddle3" && !PadMap.MapButtonShared(itemIni), "A quick item button reads as a game button shared with the map");
 var menuNames = new[] { "confirm", "back", "menu_l1", "menu_r1", "menu_l2", "menu_r2" };
 Check(InputMap.Controls.Where(InputMap.MenuOnly).Select(c => c.Name).Order().SequenceEqual(menuNames.Order()), "Menu-only actions changed");
 Check(new[] { "menu_l1", "menu_r1", "menu_l2", "menu_r2" }.All(n => InputMap.Controls.Any(c => c.Name == n)), "A menu shoulder action is missing");
@@ -346,6 +380,8 @@ Check(SeamlessSettings.Validate(settings) == null, "Join without a password (ope
 settings.SetJoinPassword("127.0.0.1:47890", "join secret");
 settings.Set("party_port", "65536");
 Check(SeamlessSettings.Validate(settings) != null, "Invalid port accepted");
+settings.Set("party_port", PartyDiscovery.Port.ToString());
+Check(SeamlessSettings.Validate(settings)?.Contains(PartyDiscovery.Port.ToString()) == true, "The discovery port was accepted as the party port");
 settings.Set("party_port", "47890");
 settings.Set("party_name", "bad name");
 Check(SeamlessSettings.Validate(settings) == null && settings.Str("party_name") == "bad_name", "Stored name was not repaired");
@@ -881,14 +917,20 @@ RandomizerTests.Run();
 WorldJoinTests.Run();
 WorldRejoinTests.Run();
 WorldSavesTests.Run();
+SaveBackupsTests.Run();
 PartyCodeTests.Run();
 MapInputTests.Run();
 DamagedFilesTests.Run();
+ShaderProgressTests.Run();
 SaveEditorTests.Run();
 CoopSetupTests.Run();
 CuratedModTests.Run();
 ModFeatureManifestTests.Run();
 SettingsSafetyTests.Run();
+// Pages are built again for a changed bbport.ini only with the player's hands off.
+Check(PageRebuildRule.MayRebuild(false, false, false, false), "An idle page was not built again");
+for (var busy = 1; busy < 16; busy++)
+    Check(!PageRebuildRule.MayRebuild((busy & 1) != 0, (busy & 2) != 0, (busy & 4) != 0, (busy & 8) != 0), "A page was built again under the player's hands: " + busy);
 Console.WriteLine("PASS: mod nightwatch.json read with the engine's rules (good, too new, beta suffix, unknown feature, bad JSON, none)");
 ChaliceGlyphDbTests.Run();
 SessionStatsTests.Run();
@@ -903,12 +945,14 @@ HostCheckTests.Run();
 UpnpTests.Run();
 HostTypeTests.Run();
 UpscalerChoiceTests.Run();
+FrameRateTests.Run();
 UpdaterDownloadCheckTests.Run();
 OnlineHostTests.Run();
 JoinOptionsTests.Run();
 ProfileNameTests.Run();
 LobbyTests.Run();
 AreaNamesTests.Run();
+DiscordPresenceTests.Run();
 MoveTests.Run();
 CommandQueueTests.Run();
 RelayTests.Run();

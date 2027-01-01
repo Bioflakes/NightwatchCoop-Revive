@@ -30,18 +30,9 @@ namespace BloodborneLauncher
             ws.Logged += OnLogged;
             ws.Saved += () => SavedText.Text = L.F($"Saved {DateTime.Now:HH:mm:ss}");
             ws.GameStateChanged += UpdatePlayButton;
-            // The game's own restart (host / join / rejoin from its menus: exit code 75, bb-start starts it again): its
-            // window's place stays covered. The line comes 0.6 s before the game ends (party_flow_game.cpp Relaunch).
-            ws.Game.Output += line =>
-            {
-                if (!line.Contains("relaunching (exit code 75", StringComparison.Ordinal)) return;
-                Dispatcher.BeginInvoke(() =>
-                {
-                    var untilWorld = RestartCoverRule.RelaunchContinues(ReadRelaunch(GameEnvironment.UserDir(ws.Settings)));
-                    Views.RestartCover.Over(Paths.PortDir, L.T("Restarting the game…"), () => ws.Game.Running, () => SeamlessSession.Read(ws.Settings), untilWorld)
-                        ?.OldGameGone();
-                });
-            };
+            ws.GameStateChanged += UpdateDiscord;
+            // The game's own restarts (host / join / rejoin from its menus, Apply and restart: exit code 75) are bb-start's to
+            // cover (engine/start/restart_cover.cpp): it outlives the game too, also when this launcher is closed.
             ws.GameCrashed += OnGameCrashed;
             ws.Initialise();
             SyncOnlineFeatures();  // off: nothing contacts the online server
@@ -64,10 +55,13 @@ namespace BloodborneLauncher
                 var names = string.Join(", ", matched.Select(SeamlessSettings.StartupRuleLabel));
                 ws.Log(L.F($"Matched the host's start-up rules ({names}): restarting the game to join."), LogLevel.Step);
                 _restarting = true;
+                var target = WorldRejoin.LastJoin;
+                var cover = Views.RestartCover.Over(Paths.PortDir, L.T("Restarting the game…"), () => ws.Game.Running);
                 try
                 {
                     await PlayOrStopAsync();
-                    if (!ws.Game.Running) await PlayOrStopAsync();
+                    cover?.OldGameGone();
+                    if (!ws.Game.Running) await JoinAgainAsync(target, target?.Off ?? default);
                 }
                 finally { _restarting = false; }
             };
@@ -120,6 +114,9 @@ namespace BloodborneLauncher
             Core.Online.Friends.FriendsService.BroadcastShown += OfferBroadcast;
             Closed += (_, _) => Core.Online.Friends.FriendsService.BroadcastShown -= OfferBroadcast;
             InitFriends();  // friends.md D: the friends column and invites (only with the friends features)
+            // bbport.ini changed by the game: pages showing it are built again once the player's hands are off (PageRebuild).
+            _iniRebuild.Tick += (_, _) => RebuildIniPages();
+            ws.IniChanged += () => { _iniRebuild.Start(); RebuildIniPages(); };
 
             var version = typeof(MainWindow).Assembly.GetName().Version;
             VersionText.Text = version == null ? "" : Updater.CurrentLabel;
@@ -184,6 +181,7 @@ namespace BloodborneLauncher
                     _ = Dispatcher.BeginInvoke(() => OfferBestSettings(firstRun: true), System.Windows.Threading.DispatcherPriority.ApplicationIdle);
             };
             Closing += OnClosing;
+            Closed += (_, _) => DiscordPresence.Stop();  // Discord also clears it when the pipe closes with the launcher
             Closed += (_, _) => { MapPrep.Stop(); ZstdFiles.Stop(); };
         }
 
@@ -244,10 +242,7 @@ namespace BloodborneLauncher
                     async () =>
                     {
                         ws.Log(L.T("Built the host's world: joining again."), LogLevel.Good);
-                        SeamlessSettings.PendingJoin = (target.Code, target.Password);
-                        SeamlessSettings.PendingHostOptions = target.HostOptions;
-                        try { if (!ws.Game.Running) await PlayOrStopAsync(); }
-                        finally { SeamlessSettings.PendingJoin = null; SeamlessSettings.PendingHostOptions = null; }
+                        if (!ws.Game.Running) await JoinAgainAsync(target, default);  // the world is a mod: mods stay on
                     },
                     (f, text) => ShowBuildBar(f, text));
             }
@@ -264,7 +259,24 @@ namespace BloodborneLauncher
             }
         }
 
-        /// <summary>The status bar's bar and text while the host's world builds.</summary>
+        /// <summary>Starts the game for the join it was started with before (null: the one in the settings).</summary>
+        private async Task JoinAgainAsync(WorldRejoin.JoinTarget? target, JoinOverrides off)
+        {
+            if (target != null)
+            {
+                SeamlessSettings.PendingJoin = (target.Code, target.Password);
+                SeamlessSettings.PendingHostOptions = target.HostOptions;
+                SeamlessSettings.PendingOff = off;
+            }
+            try { await PlayOrStopAsync(); }
+            finally
+            {
+                SeamlessSettings.PendingJoin = null;
+                SeamlessSettings.PendingHostOptions = null;
+                SeamlessSettings.PendingOff = default;
+            }
+        }
+
         /// <summary>The status bar's "Online players: N": a number while the presence socket is up, hidden otherwise.</summary>
         private Core.Online.BroadcastBoard? _broadcasts;
 
@@ -274,6 +286,7 @@ namespace BloodborneLauncher
             OnlineText.Visibility = n == null ? Visibility.Collapsed : Visibility.Visible;
         }
 
+        /// <summary>The status bar's bar and text while the host's world builds.</summary>
         private void ShowBuildBar(double fraction, string text)
         {
             BuildBar.Visibility = Visibility.Visible;
@@ -348,10 +361,37 @@ namespace BloodborneLauncher
             ReloadPages();
         }
 
+        private readonly System.Windows.Threading.DispatcherTimer _iniRebuild = new() { Interval = TimeSpan.FromMilliseconds(250) };
+
+        /// <summary>Unlike <see cref="ReloadPages"/>, only what shows bbport.ini, keeping the scroll position.</summary>
+        private void RebuildIniPages()
+        {
+            var current = PageFrame.Content as LauncherPage;
+            if (!Views.PageRebuild.MayRebuild(this, current)) return;  // the timer tries again
+            _iniRebuild.Stop();
+            _searchPagesReady = null;
+            foreach (var (type, page) in _pages.ToArray())
+            {
+                if (page is SectionPage sections) sections.RebuildIniSections(page == current);
+                else if (page.ShowsIni && !page.RefreshIni())
+                {
+                    _pages.Remove(type);
+                    page.Retire();
+                    if (page != current) continue;
+                    var view = page.View();
+                    var made = PageOf(type);
+                    made.RestoreView(view);
+                    PageFrame.Navigate(made);
+                    made.OnShown();
+                }
+            }
+        }
+
         /// <summary>Builds the pages again after settings changed underneath them, staying on the current one.</summary>
         public void ReloadPages()
         {
             var current = PageFrame.Content as LauncherPage;
+            foreach (var made in _pages.Values) made.Retire();
             _pages.Clear();
             _searchPagesReady = null; // made again for the search when its box is next focused
             if (current == null) return;
@@ -609,6 +649,9 @@ namespace BloodborneLauncher
             }
             if (text != null) Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.ApplicationIdle, () => Prompt.Tell(L.T("Settings"), text));
         }
+
+        /// <summary>The Discord status: on while the game runs (Core/DiscordPresence).</summary>
+        public void UpdateDiscord() => DiscordPresence.Update(Workspace.Current.Settings, Workspace.Current.Game.Running);
 
         private async void OnClosing(object? sender, System.ComponentModel.CancelEventArgs e)
         {
@@ -1169,7 +1212,7 @@ namespace BloodborneLauncher
             // upscaler then runs at 1:1 (DLAA whatever the preset) and in-game preset changes crashed
             // (Discord, 3440 × 1440). Its size as the output resolution keeps the shape and lets the
             // presets work: offered once per set of patches.
-            if ((outW, outH) == (1920, 1080) &&
+            if (!SeamlessSettings.PendingOff.Patches && (outW, outH) == (1920, 1080) &&
                 Patches.ResolutionSetting(GameEnvironment.PatchesDir(s)) is { Count: > 0 } native &&
                 native.Select(p => System.Text.RegularExpressions.Regex.Match(p.Name, @"(\d{3,5})x(\d{3,5})"))
                     .FirstOrDefault(m => m.Success) is { } size &&
@@ -1201,7 +1244,7 @@ namespace BloodborneLauncher
                     }
                 }
             }
-            if ((outW, outH) != (1920, 1080) && GameEnvironment.ResolutionPatchChoice is null &&
+            if (!SeamlessSettings.PendingOff.Patches && (outW, outH) != (1920, 1080) && GameEnvironment.ResolutionPatchChoice is null &&
                 Patches.ResolutionSetting(GameEnvironment.PatchesDir(s)) is { Count: > 0 } sizing)
             {
                 var names = string.Join(", ", sizing.Select(p => $"\"{p.Name}\""));
@@ -1254,6 +1297,9 @@ namespace BloodborneLauncher
                 if (choice == 1) s.Set("memory_check_off", true);
             }
 
+            // A restore or import that was cut off halfway: the saves get their folder back first.
+            SaveBackups.Recover(GameEnvironment.UserDir(s));
+
             // bbport: the current profile has no saves, but saves were found elsewhere (a folder used
             // before, or SaveGuard's safety copies): asked before the game starts a new one.
             var savesRoot = GameEnvironment.SavesRoot(s);
@@ -1298,12 +1344,6 @@ namespace BloodborneLauncher
                 ws.Log(L.F($"Heads up: the map is still being made ({MapPrep.Percent}%). Play on: the game shows a note and turns the map on by itself when it is ready, no restart needed."), LogLevel.Warn);
             if (s.Bool("switch_to_output"))
                 Show("output");
-        }
-
-        private static string ReadRelaunch(string userDir)
-        {
-            try { return System.IO.File.ReadAllText(System.IO.Path.Combine(userDir, "party_relaunch.bat")); }
-            catch (Exception e) when (e is System.IO.IOException or UnauthorizedAccessException) { return ""; }
         }
 
         private void UpdatePlayButton()

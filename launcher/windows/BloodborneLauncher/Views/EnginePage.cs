@@ -19,6 +19,8 @@ namespace BloodborneLauncher.Views
     /// </summary>
     public sealed class EnginePage : LauncherPage
     {
+        public override bool ShowsIni => true;
+
         private readonly List<Action> _resets = new();
         private readonly TextBlock _changedHint;
         private readonly TextBlock _portHint;
@@ -91,7 +93,7 @@ namespace BloodborneLauncher.Views
                 L.T("While a new shader compiles, the objects that need it appear a moment later instead of the game freezing. New: turn it off if something stays missing"),
                 "exp_compile_skip", exp);
             SettingToggle(SymbolRegular.ArrowForward24, L.T("Fast loading"),
-                L.T("Loading screens run at 30 FPS: fewer frames leave the CPU to the loading work itself. Not before cutscenes. On by default"),
+                L.T("Loading screens run at up to 120 FPS, so loads end sooner. Not before cutscenes. On by default"),
                 "exp_fast_loading", exp);
             if (ZstdFiles.Supported) ZstdRows(exp);
             ToggleRow(SymbolRegular.Flash24, L.T("Faster fades around loading screens"),
@@ -157,6 +159,7 @@ namespace BloodborneLauncher.Views
                                    L.T("Free software under the GNU GPL v3 or later with additional terms: see NOTICE in the game's folder."), "Faint"));
             ShowChanged();
             Ws.PortChanged += ShowPort;
+            OnRetire(() => Ws.PortChanged -= ShowPort);
         }
 
         public override void OnShown()

@@ -24,7 +24,10 @@ internal static class SettingsSafetyTests
         {
             Ini(dir);
             Ipv6(dir);
+            Reload(dir);
             Json(dir);
+            Damaged(dir);
+            DiscoveryPort(dir);
         }
         finally
         {
@@ -100,6 +103,115 @@ internal static class SettingsSafetyTests
         ini.Load();
         ini.MigrateRev();
         Check(ini.Get("party_ipv6", "") == "1", "a new bbport.ini has IPv6 off");
+    }
+
+    /// <summary>A damaged or locked settings.json never stops a start and is never replaced by the defaults unnoticed.</summary>
+    private static void Damaged(string dir)
+    {
+        var file = Path.Combine(dir, "damaged.json");
+        var language = Localization.Language;
+        // A key written twice and a broken escape parse, then throw at the first use: damaged like any other.
+        foreach (var text in new[]
+                 {
+                     "{\"ui_language\":\"de\",\"ui_language\":\"fr\"}",
+                     "{\"party_name\":\"a\",\"key_bindings\":{\"x\":\"1\",\"x\":\"2\"}}",
+                     "{\"ui_language\":\"\\ud800\"}",
+                     "{\"ui_language\":\"de\", ",
+                     "[1]",
+                 })
+        {
+            File.Delete(file + ".broken");
+            File.Delete(file + ".bak");
+            File.WriteAllText(file, text);
+            try
+            {
+                Localization.InitializeFrom(file);
+                Check(Localization.Language == "en", "A damaged settings.json set the language: " + text);
+                var settings = new LauncherSettings(file);
+                settings.Load();
+                settings.Map("key_bindings");
+                Check(settings.Str("ui_language") == "en", "A damaged settings.json was half read: " + text);
+                Check(File.Exists(file + ".broken") && File.ReadAllText(file + ".broken") == text, "A damaged settings.json was not kept: " + text);
+            }
+            catch (Exception e) { Check(false, $"A damaged settings.json threw {e.GetType().Name}: {text}"); }
+        }
+
+        const string Good = "{\"ui_language\":\"de\"}";
+        File.WriteAllText(file, Good);
+        Localization.InitializeFrom(file);
+        Check(Localization.Language == "de", "The language was not read from settings.json");
+        using (new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            Localization.InitializeFrom(file);
+            Check(Localization.Language == "en", "A locked settings.json set a language");
+            var settings = new LauncherSettings(file);
+            settings.Load();
+            settings.Set("ui_language", "fr");
+            settings.Save();
+        }
+        Check(File.ReadAllText(file) == Good, "A locked settings.json was written over");
+        Localization.Initialize(language);
+    }
+
+    /// <summary>What the game writes into bbport.ini while the launcher is open is read again, and no later save puts the
+    /// old values back.</summary>
+    private static void Reload(string dir)
+    {
+        var path = Path.Combine(dir, "reload.ini");
+        Environment.SetEnvironmentVariable("BB_CONFIG", path);
+        File.WriteAllText(path, "upscaler=fsr\nshow_fps=0\n");
+        var ini = new IniFile();
+        ini.Load();
+        Check(!ini.Reload(), "An unchanged ini counted as changed");
+        ini.Set("preset", "3");
+        ini.Save();
+        Check(!ini.Reload(), "The launcher's own save counted as the game's");
+
+        ini.Set("sharpen", "0.80");  // pending: the game writes before the launcher saves
+        File.WriteAllText(path, "upscaler=dlss\nshow_fps=1\npreset=3\n");
+        Check(ini.Reload() && ini.Get("upscaler") == "dlss" && ini.Get("show_fps") == "1", "The game's change was not read again");
+        Check(ini.Get("sharpen") == "0.80", "Reading again dropped a change not saved yet");
+        Check(!ini.Reload(), "One change of the game was reported twice");
+        ini.Set("show_fps", "1");  // a page built from the new values writes them back: no change of the launcher's
+        ini.Save();
+        var text = File.ReadAllText(path);
+        Check(text.Contains("upscaler=dlss") && text.Contains("show_fps=1") && text.Contains("sharpen=0.80"), "A save after reading again lost a value");
+
+        // A save that happens to read the game's change first still leaves it to be reported.
+        File.WriteAllText(path, text.Replace("upscaler=dlss", "upscaler=taa"));
+        ini.Set("preset", "4");
+        ini.Save();
+        Check(ini.Reload() && ini.Get("upscaler") == "taa", "A change read by a save was not reported");
+
+        using (new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            Check(!ini.Reload() && ini.Get("upscaler") == "taa", "A locked ini changed the values held");
+    }
+
+    /// <summary>A 0.3.4 settings file with the party port 9308 (its own "Move" fix saved it) hosts and joins again.</summary>
+    private static void DiscoveryPort(string dir)
+    {
+        var file = Path.Combine(dir, "port.json");
+        foreach (var mode in new[] { "host", "join" })
+        {
+            File.WriteAllText(file, "{\"party_mode\":\"" + mode + "\",\"party_name\":\"Hunter\",\"party_port\":\"9308\",\"party_code\":\"BBP3-X\",\"perf_defaults_b4\":true}");
+            var settings = new LauncherSettings(file);
+            settings.Load();
+            Check(SeamlessSettings.MoveDiscoveryPort(settings) && settings.Str("party_port") == "9307" && SeamlessSettings.Validate(settings) == null,
+                $"A saved port 9308 was not moved ({mode})");
+            settings.Save();
+            settings = new LauncherSettings(file);
+            settings.Load();
+            Check(!SeamlessSettings.MoveDiscoveryPort(settings) && settings.Str("party_port") == "9307", "The moved port was not saved");
+            settings.Set("party_port", "9308");  // typed now: kept, and refused with the message
+            settings.Save();
+            settings = new LauncherSettings(file);
+            settings.Load();
+            Check(!SeamlessSettings.MoveDiscoveryPort(settings) && SeamlessSettings.Validate(settings) != null, "A port 9308 typed now was changed or accepted");
+            File.Delete(file);
+        }
+        var fresh = new LauncherSettings(file);
+        fresh.Load();
+        Check(!SeamlessSettings.MoveDiscoveryPort(fresh) && fresh.Str("party_port") == "", "A new settings file got a port");
     }
 
     private static void Json(string dir)

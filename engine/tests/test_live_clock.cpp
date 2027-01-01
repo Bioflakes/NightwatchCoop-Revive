@@ -2,6 +2,7 @@
 // Live FPS clock rules (gpu/shim/engine/live_clock_rules.h); cases from visy's tests/test_frame_rate.cpp
 // (0.7.8). ninja -C out/gpu live-clock-test
 #include "live_clock_rules.h"
+#include "remo_preroll.h"
 
 #include <cassert>
 #include <cmath>
@@ -38,6 +39,39 @@ int main() {
         assert(std::fabs(std::log(kept) / std::log(0.65) - 300.0) < 0.05);
         // Ticked: at most the game's 1.0 on any frame, never more than one a frame.
         assert(SlopeGain(1.0f, dt, false, true) == 0.0f);
+    }
+    // A cutscene's hidden pre-roll (remo_preroll.h): 10 frames of it (-10 to 0) take 10 instant ticks at the game's
+    // 1/30 s at any target, 80 by the measured time (1/240 s at least); a shown frame steps as without it.
+    for (const int fps : {0, 30, 60, 120, 144}) {
+        for (const bool on : {true, false}) {
+            LiveClockState a;
+            float frame = -10.0f, interval = 0.0f;
+            int ticks = 0;
+            for (; frame < -1e-3f; ++ticks) frame += 30.0f * PrerollStep(a, 0.001f, fps, 30, interval, on);
+            assert(on ? ticks == 10 : ticks == 80);
+            assert(Near(interval, fps ? 1.0f / float(fps) : 1.0f / 240, 1e-6f));
+        }
+        LiveClockState a, b;
+        float ia = 0.0f, ib = 0.0f;
+        const float t = fps ? 1.0f / float(fps) : 1.0f / 240;
+        for (int i = 0; i < 100; ++i) { // the carry between shown frames is not touched by a pre-roll between them
+            const float m = t * (1.0f + 0.01f * std::sin(float(i)));
+            assert(PrerollStep(a, m, fps, 30, ia, false) == LiveClockStep(b, m, fps, 30, ib) && ia == ib);
+            if (i % 10 == 0) assert(PrerollStep(a, 0.001f, fps, 30, ia, true) == Frame30);
+        }
+    }
+    // The cloth's steps in a hidden tick add up to its 1/30 s: at 30 one, at 120 four, never more than eight.
+    assert(ClothPasses(Frame30) == 1 && ClothPasses(1.0f / 60) == 2 && ClothPasses(1.0f / 120) == 4);
+    assert(ClothPasses(1.0f / 240) == 8 && ClothPasses(0.0001f) == 8 && ClothPasses(0.5f) == 1);
+    assert(ClothPasses(0.0f) == 1 && ClothPasses(NAN) == 1);
+    {
+        PrerollRun run;
+        assert(!run.Tick(false, Frame30, 1.0));
+        for (int i = 1; i <= 10; ++i) assert(!run.Tick(true, Frame30, 1.0 + 0.001 * i));
+        assert(run.Tick(false, 0.008f, 1.012) && run.ticks == 10);
+        assert(std::fabs(run.game - 10.0 / 30) < 1e-4 && std::fabs(run.real - 0.012) < 1e-9);
+        assert(!run.Tick(false, 0.008f, 1.02) && !run.Tick(true, Frame30, 1.03) && run.Tick(false, 0.008f, 1.04));
+        assert(run.ticks == 1);
     }
     assert(!LiveWanted("uncap", nullptr, false));
     assert(LiveWanted("uncap", nullptr, true));
@@ -88,15 +122,28 @@ int main() {
         LiveClockStep(a, t60 * 1.01f, 60, 30, interval);
         assert(Near(LiveClockStep(a, 1.0f / 120, 120, 30, interval), 1.0f / 120, 1e-6f));
     }
-    // Fast loading's 30 FPS loading screens stay at 30 under the live clock (0.2.7 drew them at the target).
-    assert(Near(LoadingInterval(1.0f / 60, true), Frame30, 1e-7f));
-    assert(Near(LoadingInterval(1.0f / 240, true), Frame30, 1e-7f));
-    assert(Near(LoadingInterval(1.0f / 60, false), 1.0f / 60, 1e-7f));
-    // Cloth (#37): 1 at 30 FPS and slower, (30 dt)^2 above; linear for power 1; bad input keeps the game's.
-    assert(Near(ClothScale(Frame30, 2.0f), 1.0f, 1e-6f) && Near(ClothScale(0.05f, 2.0f), 1.0f, 1e-6f));
-    assert(Near(ClothScale(1.0f / 60, 2.0f), 0.25f, 1e-5f) && Near(ClothScale(1.0f / 120, 2.0f), 0.0625f, 1e-5f));
-    assert(Near(ClothScale(1.0f / 60, 1.0f), 0.5f, 1e-5f));
-    assert(ClothScale(NAN, 2.0f) == 1.0f && ClothScale(0.0f, 2.0f) == 1.0f);
+    // Cloth: the game's stiffness up to 60 steps a second (its two a frame at 30 FPS), 60 dt above; bad input keeps
+    // the game's.
+    assert(ClothScale(Frame30) == 1.0f && ClothScale(0.05f) == 1.0f && Near(ClothScale(1.0f / 60), 1.0f, 1e-6f));
+    assert(Near(ClothScale(1.0f / 120), 0.5f, 1e-5f) && Near(ClothScale(1.0f / 240), 0.25f, 1e-5f));
+    assert(ClothScale(NAN) == 1.0f && ClothScale(0.0f) == 1.0f);
+    // The cloth's own steady step, once set; a stutter (1/30 s) does not give the full stiffness then.
+    assert(ClothStep(1.0f / 120, Frame30) == 1.0f / 120 && ClothStep(0.0f, 1.0f / 60) == 1.0f / 60);
+    assert(ClothStep(NAN, 1.0f / 60) == 1.0f / 60);
+    // The hitbox velocity (Lantern a4b92fcc6): movement x PerSecond is the same speed a second at every rate.
+    for (const int fps : {30, 60, 90, 120, 144, 240}) {
+        const float dt = 1.0f / float(fps);
+        assert(Near(dt * PerSecond(dt), 1.0f, 1e-5f));
+    }
+    assert(PerSecond(Frame30) == 30.0f && PerSecond(0.05f) == 30.0f && PerSecond(0.0f) == 30.0f);
+    assert(PerSecond(NAN) == 30.0f && PerSecond(-1.0f) == 30.0f && PerSecond(1e-6f) == 1000.0f);
+    // The character preview's turn (bbhost f659d6b1d): a second of held stick turns as far as 30 of the game's steps.
+    for (const float step : {0.04f, 0.03f}) {
+        for (const int fps : {30, 60, 90, 120, 144, 240})
+            assert(Near(PreviewTurn(step, 1.0f / float(fps)) * float(fps), step * 30.0f, 1e-4f));
+        assert(PreviewTurn(step, Frame30) == step && PreviewTurn(step, 0.05f) == step);
+        assert(PreviewTurn(step, 0.0f) == step && PreviewTurn(step, -1.0f) == step && PreviewTurn(step, NAN) == step);
+    }
     // The effects' step in whole 1/60 s, the rest carried (visy 0.8.3 #39, bbhost 6f735f4; his test_frame_rate.cpp).
     {
         auto pattern = [](float dt, int frames, float* out) {

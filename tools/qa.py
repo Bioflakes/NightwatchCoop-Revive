@@ -5,18 +5,25 @@
     python tools/qa.py run   --level merge             # native + Python + launcher checks + a world from the tree
     python tools/qa.py run   --level release --package <dir>   # + full build, smoke, co-op rows, privacy
     python tools/qa.py run   --only native,launcher    # named layers
+    python tools/qa.py run   --level release --all     # also what did not change since the last release tag
+
+Slow checks run only when something they depend on changed (tools/qa_covers.py): each co-op row but `join`, the generator, world
+and worker layers and native's gpu tests, against the newest release tag (merge, release) or the diff base (change). The
+report names what was left out. Named layers (--only) and rows (--scenario) always run.
 
 Layers (QA_TESTING.md has the why of each):
   build     cmake out/gpu + build.sh (LTO default; re-hashes the party build ID)
   native    ninja seamless-tests + ctest -j8 (change level: ctest -LE gpu; the gpu-labelled tests run at merge and release)
   python    engine/tests through pytest (CLANG64 Python 3.12): unittest classes and plain pytest functions alike
-  tools     tools/ Python tests through pytest: area_check, catalog_intake, tools/merger/tests (the merger's game
+  tools     tools/ Python tests through pytest: area_check, catalog_build, recipe_catalog, tools/merger/tests (the merger's game
             round trip reads the game, --game; skips without it)
   worker    tools/online-worker: npm test (vitest in the Workers pool + the protocol vectors); npm ci first when
             node_modules is missing. Never deploys, never starts wrangler dev
   relay     tools/relay-server: npm test (node --test; needs node >= 24)
   launcher  dotnet SeamlessTests, LocalizationChecks, DisplayChecks
-  smoke     tools/smoke-game.py: one headless, muted new game (party tick, new-game progression, no crash line)
+  smoke     tools/smoke-game.py: one headless, muted new game (party tick, new-game progression, no crash line); it ends
+            20 s after the last proof. The release level starts it cold, as a player's first start, and lets it run on
+            to --smoke-seconds
   coop      tools/smoke-coop.py rows from tools/qa_scenarios.json (host + guest, headless, isolated saves)
   generator tools/randomizer unit tests (needs the game's files; about 15 min)
   world     the randomizer through the launcher: a world is generated and found as a world (needs the game's files; no
@@ -40,9 +47,14 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 import zipfile
+
+from artifacts import artifact_root
+import qa_covers
+from smoke_common import CRASH_RX, listed_games, process_alive, stuck_games
 
 REPO = Path(__file__).resolve().parent.parent
 BASH = Path(r'C:\msys64\usr\bin\bash.exe')
@@ -54,11 +66,9 @@ LEVELS = {
     'release': ['build', 'native', 'python', 'tools', 'worker', 'relay', 'launcher', 'generator', 'smoke', 'coop', 'world',
                 'privacy'],
 }
-RELEASE_SCENARIOS = ['join', 'bossregion', 'core', 'deaths', 'boss', 'guestrest', 'loadgap', 'invade',
-                     'relay', 'relaykill', 'unreachable',
-                     'revive_timer', 'revive_strikes', 'revive_wipe', 'revive_off', 'revive_boss']
 # The Python tests of tools/ (the generator's own tests are the generator layer).
-TOOLS_TESTS = ['tools/test_area_check.py', 'tools/test_catalog_intake.py', 'tools/merger/tests']
+TOOLS_TESTS = ['tools/test_area_check.py', 'tools/test_recipe_catalog.py', 'tools/test_catalog_build.py',
+               'tools/merger/tests']
 # Touched path -> layers; the first matching rule wins (a party-only change needs the co-op rows, not the solo
 # smoke). The order of LAYERS decides the run order.
 RULES = [
@@ -74,14 +84,11 @@ RULES = [
     (r'^launcher/', ['launcher']),
     (r'^tools/randomizer/', ['python', 'generator', 'world']),
     (r'^tools/(package-seamless|release)\.ps1$', ['smoke']),
-    (r'^tools/(smoke-|qa)', ['python']),
+    (r'^tools/(smoke[-_]|qa|artifacts)', ['python']),
     (r'^tools/online-worker/', ['worker']),
     (r'^tools/relay-server/', ['relay']),
-    (r'^tools/(merger/|(test_)?(area_check|catalog_intake)\.py$)', ['tools']),
+    (r'^tools/(merger/|(test_)?(area_check|catalog_build|recipe_catalog)\.py$)', ['tools']),
 ]
-# Engine fault / stop lines, Vulkan errors and visy's common smoke negatives (Session lost, boot stall),
-# as tools/smoke-coop.py (not the optional trace of a caught C++ exception, "C++ exception, thread N").
-CRASH_RX = r'(?i)(?:guest|host) fault|uncaught C\+\+ exception|VK_ERROR|STOP: guest raised|assertion failed|EXCEPTION_ACCESS|fatal error|Session lost|\[WATCHDOG\] Boot stalled'
 GAME_FILES = ('eboot.elf', 'boot-linked.bin')
 GENERATOR = REPO / 'tools' / 'randomizer'
 
@@ -117,14 +124,13 @@ def pick(out, pattern, limit=12):
 
 
 def running_games():
-    """Pids of every bb-probe.exe on this PC (another session's test, the user's own game)."""
-    out = subprocess.run(['tasklist', '/FI', 'IMAGENAME eq bb-probe.exe', '/FO', 'CSV', '/NH'],
-                         capture_output=True, encoding='oem', errors='replace').stdout  # localized "no tasks" line
-    return re.findall(r'^"bb-probe\.exe","(\d+)"', out, re.M)
+    """Pids of every bb-probe.exe that runs on this PC (another session's test, the user's own game). One that has exited
+    but stays listed is not waited for: it never goes (smoke_common.stuck_games says so)."""
+    return [str(pid) for pid, _ in listed_games() if process_alive(pid)]
 
 
 def git(*args):
-    return subprocess.run(['git', '-C', str(REPO), *args], capture_output=True, text=True).stdout
+    return subprocess.run(['git', '-C', str(REPO), *args], capture_output=True, encoding='utf-8', errors='replace').stdout
 
 
 def default_base():
@@ -179,11 +185,6 @@ def subst_drive():
     return None
 
 
-def artifact_root():
-    root = Path(os.environ.get('BB_ARTIFACT_ROOT', r'D:\project-artifacts\BloodborneSeamless'))
-    return root if root.anchor and Path(root.anchor).exists() else REPO / 'work' / 'artifacts'
-
-
 class Run:
     def __init__(self, args):
         self.args = args
@@ -192,6 +193,10 @@ class Run:
         self.drive = subst_drive()
         self.results = {}
         self.notes = {}
+        self.left_out = {}   # slow layer (or 'gpu') -> why it does not run (qa_covers.pick_layers)
+        self.scenarios = []  # the co-op rows to run
+        self.skipped = {}    # the others -> why not
+        self.cpu_free = threading.Event()  # native's build and parallel tests are over (its gpu tests may still run)
 
     def tree(self):
         """This tree as the MSYS2 shell sees it, through the subst drive when there is one."""
@@ -232,13 +237,15 @@ class Run:
         """Waits (up to --wait-games minutes) until no other game runs: two more ~9 GB games beside them
         starve each other and turn a run into noise. False when the PC stayed busy."""
         started = time.monotonic()
+        for line in stuck_games():
+            print(f'  {what}: {line}', flush=True)
         pids, told = running_games(), False
         while pids and time.monotonic() < started + self.args.wait_games * 60:
             # The previous row's games are gone a few seconds after it ends: say nothing about those.
             if not told and time.monotonic() > started + 20:
                 print(f'  {what}: waiting for {len(pids)} other game(s) to exit (pids {", ".join(pids)})', flush=True)
                 told = True
-            time.sleep(2)
+            time.sleep(0.5)
             pids = running_games()
         return not pids
 
@@ -261,14 +268,22 @@ class Run:
             err = next((l for l in out.splitlines() if 'error:' in l), 'see native.log')
             return self.done('native', False, f'test build failed: {err[:140]}', t, pick(out, r'error:'))
         # The gpu-labelled tests (RUN_SERIAL, real Vulkan; motion-shader-test alone takes about 10 minutes) run at
-        # merge and release and with --only; a change runs the rest.
+        # merge and release and with --only; a change runs the rest. They come second, one at a time on an otherwise
+        # idle CPU: the side layers run beside them (execute).
         quick = self.args.level == 'change'
-        code, out = self.sh('native', f'cd {self.tree()}/engine/out/gpu && ctest -j8 --output-on-failure'
-                                      + (' -LE gpu' if quick else ''), shell_bash=True)
-        found, summary = parse_ctest(out)
-        summary += ' (without the gpu label)' if quick else ''
-        return self.done('native', code == 0 and found, summary, t,
-                         pick(out, r'(?i)\*\*\*Failed|\(Failed\)|\(Timeout\)|assert|FAIL|error', 20))
+        summaries, passed, note = [], True, []
+        left_out = self.left_out.get('gpu')
+        for label in ['-LE gpu'] if quick or left_out else ['-LE gpu', '-L gpu']:
+            code, out = self.sh('native', f'cd {self.tree()}/engine/out/gpu && ctest -j8 --output-on-failure {label}',
+                                shell_bash=True)
+            self.cpu_free.set()
+            found, summary = parse_ctest(out)
+            passed &= code == 0 and found
+            summaries.append(summary)
+            if code != 0 or not found:
+                note += pick(out, r'(?i)\*\*\*Failed|\(Failed\)|\(Timeout\)|assert|FAIL|error', 20)
+        summary = summaries[0] + (' (without the gpu label)' if quick else f'; gpu label: {left_out or summaries[1]}')
+        return self.done('native', passed, summary, t, note)
 
     def pytest(self, layer, paths, cwd, env=None):
         """One pytest run over `paths` (-rfE: a FAILED / ERROR line per failing test, for the note)."""
@@ -395,14 +410,18 @@ class Run:
         if not self.game_slot('smoke'):
             return self.done('smoke', False, f'not run: other games still running after {self.args.wait_games} min', t)
         name = f'qa-{self.name}'
+        # The release level: a player's first start (nothing prepared) and the whole time, for what only minutes show
+        # (the texture cache frees what was unused for 120 s, reports every minute).
+        whole = self.args.level == 'release'
         code, out = self.sh('smoke', [str(PYTHON), str(REPO / 'tools' / 'smoke-game.py'), '--seconds', str(self.args.smoke_seconds),
-                                      '--name', name, '--new-game', '--game', self.args.game], env=self.game_env())
+                                      '--name', name, '--new-game', '--game', self.args.game]
+                            + (['--cold', '--soak'] if whole else []), env=self.game_env())
         tick = 'party tick seen: True' in out
         progressed = 'New-game progression verified: True' in out
         log = artifact_root() / f'smoke-{name}' / 'session.log'
         text = log.read_text(encoding='utf-8', errors='replace') if log.exists() else ''
         crashes = len(re.findall(CRASH_RX, text)) if log.exists() else -1
-        summary = f'tick {tick}, new-game progression {progressed}, crash lines {crashes} ({self.args.smoke_seconds} s)'
+        summary = f'tick {tick}, new-game progression {progressed}, crash lines {crashes} ({time.monotonic() - t:.0f} s{", cold start" if whole else ""})'
         note = pick(text, CRASH_RX, 8) + [f'harness: {l}' for l in out.strip().splitlines()[-6:]] + [f'session log: {log}']
         return self.done('smoke', code == 0 and tick and progressed and crashes == 0, summary, t, note)
 
@@ -547,32 +566,60 @@ class Run:
         head = git('log', '-1', '--format=%h %s').strip()
         print(f'QA run {self.name} on {head[:70]} (drive {self.drive or "none"}): {", ".join(layers)}', flush=True)
         started = time.monotonic()
-        # The build comes first (smoke needs its exes); the checks that need no game run side by side;
-        # games run one after another (a host and a guest already make two).
-        alone = ('python', 'tools', 'worker', 'relay', 'generator')
+        # The build comes first (smoke needs its exes). Then what needs no game, side by side where it can be:
+        #   native + launcher       native's build and parallel tests load every core;
+        #   tools, worker, relay    sockets and a workerd pool: beside each other, once those are over;
+        #   world                   after launcher (one build output), beside the same three.
+        # python and generator run alone after all of it: the Python tests hold timing tests (test_logdrain) that fail
+        # beside a test build or the generator's tests. Then the games, one after another (a host and a guest already
+        # make two), with nothing beside them.
         if 'build' in layers and not self.build():
-            layers = [l for l in layers if l in alone + ('launcher',)]
-        side = [l for l in layers if l in ('native', 'launcher')]
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            ok = dict(zip(side, pool.map(lambda l: getattr(self, l)(), side)))
-        # The Python tests hold timing tests (test_logdrain): beside native's test build (every core for
-        # minutes after a fresh configure) or the generator's tests they fail. Each runs alone; so do the tools,
-        # Worker and relay suites (sockets and a workerd pool: kept off a busy CPU too).
-        for layer in [l for l in layers if l in alone]:
-            getattr(self, layer)()
-        for layer in [l for l in layers if l in ('smoke', 'coop', 'world', 'privacy')]:
-            if layer in ('smoke', 'coop') and ok.get('native') is False:
+            layers = [l for l in layers if l in ('python', 'tools', 'worker', 'relay', 'generator', 'launcher')]
+        if 'native' not in layers:
+            self.cpu_free.set()
+        for layer in [l for l in layers if l in self.left_out]:
+            self.results[layer] = {'status': 'UNCHANGED', 'summary': f'not run: {self.left_out[layer]}', 'seconds': 0}
+            print(f'  UNCHANGED {layer}: not run: {self.left_out[layer]}', flush=True)
+
+        def chain(*names):
+            for layer in names:
+                if layer in layers and layer not in self.left_out:
+                    if layer not in ('native', 'launcher'):
+                        self.cpu_free.wait()
+                    getattr(self, layer)()
+
+        def native():
+            try:
+                chain('native')
+            finally:
+                self.cpu_free.set()  # a failed test build too
+        jobs = [native, lambda: chain('launcher', 'world'), lambda: chain('tools'), lambda: chain('worker', 'relay')]
+        with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+            for job in [pool.submit(job) for job in jobs]:
+                job.result()
+        chain('python')
+        chain('generator')
+        for layer in [l for l in layers if l in ('smoke', 'coop', 'privacy')]:
+            if layer in ('smoke', 'coop') and self.results.get('native', {}).get('status') == 'FAIL':
                 self.results[layer] = {'status': 'SKIP', 'summary': 'native failed', 'seconds': 0}
                 print(f'  SKIP {layer}: native failed', flush=True)
                 continue
             getattr(self, layer)()
         self.report(layers, head, time.monotonic() - started)
-        return all(r['status'] == 'PASS' for r in self.results.values())
+        return all(r['status'] in ('PASS', 'UNCHANGED') for r in self.results.values())
+
+    def skipped_rows(self):
+        """'bossregion, guestrest (unchanged since v0.3.4); fiverejoin (by hand only ...)'"""
+        reasons = {}
+        for row, why in self.skipped.items():
+            reasons.setdefault(why, []).append(row)
+        return '; '.join(f"{', '.join(rows)} ({why})" for why, rows in reasons.items())
 
     def report(self, layers, head, seconds):
-        verdict = 'PASS' if all(r['status'] == 'PASS' for r in self.results.values()) else 'FAIL'
+        verdict = 'PASS' if all(r['status'] in ('PASS', 'UNCHANGED') for r in self.results.values()) else 'FAIL'
         data = {'run': self.name, 'commit': head, 'level': self.args.level, 'layers': layers, 'verdict': verdict,
                 'seconds': round(seconds), 'results': self.results,
+                'rows_not_run': self.skipped if 'coop' in layers else {},
                 'dirty': bool(git('status', '--porcelain', '--untracked-files=no').strip())}
         (self.dir / 'report.json').write_text(json.dumps(data, indent=2), encoding='utf-8')
         if self.notes:
@@ -584,6 +631,8 @@ class Run:
         for layer in layers:
             r = self.results.get(layer, {'status': 'SKIP', 'summary': '', 'seconds': 0})
             lines.append(f"| {layer} | {r['status']} | {r['seconds']} s | {r['summary']} |")
+        if 'coop' in layers and self.skipped:
+            lines += ['', 'Co-op rows not run: ' + self.skipped_rows() + '.']
         if self.notes:
             lines += ['', f'Failure notes: `failures.txt` ({", ".join(self.notes)}).']
         lines += ['', 'Not covered by these layers: anything a player sees (headless runs draw nothing), real networks,',
@@ -598,10 +647,12 @@ def main():
     parser.add_argument('--level', choices=['change', 'merge', 'release'])
     parser.add_argument('--only', help='Comma-separated layers instead of a level.')
     parser.add_argument('--base', help='change level: diff base (default the first of fork/main, upstream/main, origin/main).')
-    parser.add_argument('--scenario', help='coop rows to run (comma-separated; default join for a change, every release row for a release).')
+    parser.add_argument('--scenario', help='coop rows to run (comma-separated; default: join and each row whose covered code changed).')
+    parser.add_argument('--all', action='store_true', help='Run the slow layers and rows whose code did not change too.')
     parser.add_argument('--package', type=Path, help="Package folder for the world and privacy layers (world without it: the tree's generator).")
     parser.add_argument('--game', default=os.environ.get('BB_QA_GAME', r'C:\Games\CUSA03173'))
-    parser.add_argument('--smoke-seconds', type=int, default=240)
+    parser.add_argument('--smoke-seconds', type=int, default=240,
+                        help="smoke: its deadline (it ends once proven); at the release level its whole length.")
     parser.add_argument('--wait-games', type=int, default=30,
                         help='smoke / coop: minutes to wait for games already running on this PC (default 30).')
     parser.add_argument('--repeat', type=int, default=1, help='coop: run each row N times (timing-sensitive rows: 3).')
@@ -610,24 +661,42 @@ def main():
     args.base = args.base or default_base()
     if not args.level and not args.only:
         parser.error('give --level or --only')
+    rows = json.loads((REPO / 'tools' / 'qa_scenarios.json').read_text(encoding='utf-8'))
+    # A change compares with its base; a merge, a release and named layers with the last release.
+    reference = args.base if args.level == 'change' else qa_covers.release_tag(git)
+    paths = touched(reference) if reference and git('rev-parse', '--verify', '--quiet', reference).strip() else None
+    if paths is None:
+        reference = None
+    picked, skipped = qa_covers.pick_rows(rows, paths or [], reference, qa_covers.rows_at(git, reference) if reference else None,
+                                          args.all)
+    run = Run(args)
     if args.only:
         layers = [l for l in LAYERS if l in args.only.split(',')]
         reason = 'named layers'
     elif args.level == 'change':
-        paths = touched(args.base)
-        layers = layers_for(paths)
-        reason = f'{len(paths)} touched file(s) since {args.base}'
+        layers = layers_for(touched(args.base))
+        # Code of a row outside the party's folders (the relay server, the Worker's mailbox): the rows run too.
+        if reference and set(picked) - set(qa_covers.ALWAYS) and 'coop' not in layers:
+            layers = [l for l in LAYERS if l in layers or l == 'coop']
+        reason = f'{len(touched(args.base))} touched file(s) since {args.base}'
     else:
         layers = LEVELS[args.level]
         reason = f'{args.level} level'
-    run = Run(args)
-    run.scenarios = (args.scenario.split(',') if args.scenario else
-                     RELEASE_SCENARIOS if args.level == 'release' else ['join'])
-    print(f'Layers ({reason}): {", ".join(layers) or "none"}' + (f'; co-op rows: {", ".join(run.scenarios)}' if 'coop' in layers else ''))
+        run.left_out = qa_covers.pick_layers(layers, paths or [], reference, args.all, args.package is not None)
+    run.scenarios = args.scenario.split(',') if args.scenario else [name for name in rows if name in picked]
+    run.skipped = {} if args.scenario else skipped
+    print(f'Layers ({reason}): {", ".join(layers) or "none"}'
+          + (f'; co-op rows: {", ".join(run.scenarios)}' if 'coop' in layers else '')
+          + (f'; not run: {run.skipped_rows()}' if 'coop' in layers and run.skipped else ''))
+    for layer, why in run.left_out.items():
+        print(f"  left out: {'the gpu tests of native' if layer == 'gpu' else layer}: {why}")
     if args.action == 'plan' or not layers:
         if args.level == 'change' and args.action == 'plan':
             for path in touched(args.base)[:40]:
                 print(f'  {path} -> {", ".join(layers_for([path])) or "-"}')
+        if args.action == 'plan' and 'coop' in layers and not args.scenario:
+            for name in run.scenarios:
+                print(f'  row {name}: {picked[name]}')
         return 0
     if args.level == 'release' and not run.drive:
         print('release level: map a subst drive to this tree first (exes built under C:\\Users embed the user name)')

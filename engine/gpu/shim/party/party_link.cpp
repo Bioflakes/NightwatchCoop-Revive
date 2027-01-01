@@ -8,6 +8,7 @@
 #include "party_sock.h"
 #include "party_rudp.h"
 #include "../net/netsim.h"
+#include "../net/party_port_rules.h"
 
 #include <algorithm>
 #include <cctype>
@@ -664,7 +665,10 @@ bool diagnostic_hook_name(const std::string& name) {
 bool host_world_hook_name(const std::string& name) {
     return name.rfind("progress:", 0) == 0 || name.rfind("story capture", 0) == 0 ||
            name.rfind("hifps:", 0) == 0 ||
-           name.rfind("load speed:", 0) == 0;  // presentation / load speed only (bbport_hifps.cpp, bbport_load_speed.cpp), not part of the party identity
+           name.rfind("pool guard:", 0) == 0 ||
+           name.rfind("nav faces:", 0) == 0 ||     // when this PC frees a memory block (bbport_nav_faces.cpp)
+           name.rfind("glyph screen:", 0) == 0 ||  // this PC's menu; part of it goes in only with the generated movies
+           name.rfind("load speed:", 0) == 0;  // presentation / load speed / graphics memory only (bbport_hifps.cpp, bbport_load_speed.cpp, bbport_pool_guard.cpp), not part of the party identity
 }
 
 std::string hook_option_label(const std::string& name) {
@@ -771,7 +775,7 @@ bool sanitize_vitals(MemberVitals& v) {
 void apply_link_env(LinkConfig& cfg) {
     if (const char* v = std::getenv("BB_PARTY_PORT"); v && *v) {
         long p = std::strtol(v, nullptr, 10);
-        if (p > 0 && p <= 65535) cfg.port = static_cast<std::uint16_t>(p);
+        if (bbnet::party_port_ok(p)) cfg.port = static_cast<std::uint16_t>(p);
     }
     if (const char* v = std::getenv("BB_PARTY_MAX"); v && *v) {
         long m = std::strtol(v, nullptr, 10);
@@ -916,6 +920,7 @@ struct PartyLink::Impl {
     mutable std::condition_variable state_cv;
     LinkState state = LinkState::Idle;
     bool stopping = false;
+    std::mutex join_mu;  // stop(): one caller joins the threads, a second one waits for it
     std::thread io_thread;
     Clock::time_point start_time = Clock::now();
     Clock::time_point freeze_until{};
@@ -2752,6 +2757,8 @@ void PartyLink::stop(bool graceful) {
         I.publish();
     }
 join:
+    // Leave and the game's exit can both stop the link: two joins of one thread end the process.
+    std::lock_guard<std::mutex> jl(I.join_mu);
     if (I.io_thread.joinable()) I.io_thread.join();
     {
         std::lock_guard<std::mutex> lk(I.dmu);

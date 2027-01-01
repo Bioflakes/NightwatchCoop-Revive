@@ -20,7 +20,9 @@
 #include "common/types.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/fault_manager.h"
+#include "video_core/buffer_cache/bind_pace_rules.h"
 #include "video_core/buffer_cache/range_set.h"
+#include "video_core/renderer_vulkan/front_upload_rule.h"
 #include "video_core/renderer_vulkan/vk_semaphore.h"
 
 namespace AmdGpu {
@@ -153,8 +155,14 @@ public:
                                                              bool is_written,
                                                              bool is_texel_buffer = false);
 
-    /// Attempts to obtain a buffer without modifying the cache contents.
-    [[nodiscard]] std::pair<const Buffer*, u64> ObtainBufferForImage(VAddr device_addr, u32 size);
+    /// Attempts to obtain a buffer without modifying the cache contents. bbport BB_FRONT_UPLOADS:
+    /// `source_kind`, when given, says where the data comes from (front_upload_rule.h).
+    [[nodiscard]] std::pair<const Buffer*, u64> ObtainBufferForImage(
+        VAddr device_addr, u32 size, Vulkan::FrontUpload::Source* source_kind = nullptr);
+    /// bbport BB_FRONT_UPLOADS: whether a GPU write to the guest range was noted in the open
+    /// submission (the write ticks, by guest address: in place through the arena or a guest chunk
+    /// buffer alike).
+    [[nodiscard]] bool GuestWrittenInSubmission(VAddr addr, u64 size) const;
     /// bbport: advances whenever residency changes (blocks moved between in place and VRAM,
     /// evicted, restored): a binding obtained before such a change may name the old place.
     static u64 ResidencyStamp() noexcept {
@@ -553,6 +561,7 @@ private:
     std::vector<std::pair<VAddr, u64>> precise_uploads;
     std::atomic<bool> late_writes_pending{false};
     u64 bind_wait_tick = 0;                            ///< the next arena binds wait for it
+    u64 bind_order_tick = 0; ///< bbport BB_BIND_PACE: BindPace::OnBindQueue's `order`
     std::array<std::unique_ptr<Buffer>, 256> chunk_buffers{}; ///< per guest memory chunk (Chunk::index)
 
     u32 arena_memory_type_index{};
@@ -586,6 +595,22 @@ private:
     /// go back to the driver (ProcessIdleBlocks). Blocks of unmapped memory leave VRAM too.
     static constexpr u64 USE_GROUP_BITS = 21;
     std::vector<u32> group_use;
+    /// bbport BB_BIND_PACE (bind_pace_rules.h; empty when off): per the same 2 MiB, the submission that
+    /// last bound it and the one that last copied into it; and the last one with a shader that read the
+    /// game's memory through the page table.
+    std::vector<u64> group_tick, group_upload_tick;
+    u64 dma_tick = 0;
+    BindPace::Window bind_window;
+    u64 demotions_tick = 0; ///< the submission ProcessDemotions last ran for
+    /// Notes a use of [address, address + size) by the submission being recorded.
+    void NoteUseTick(VAddr address, u64 size, bool upload = false);
+    [[nodiscard]] u64 LastUseTick(u64 block) const;
+    /// bind_order_tick covers the uses of blocks [first, end), about to be bound without a wait.
+    void OrderBind(u64 first, u64 end);
+    [[nodiscard]] BindPace::Gpu BindPaceGpu() const;
+    /// Whether the moves of blocks in use go now: the next bind waits for running work anyway, or a
+    /// window has passed since the last one that did.
+    [[nodiscard]] bool BindDrainOpen(const BindPace::Gpu& gpu) const;
     /// Groups with blocks moved in place for idleness, and those blocks: bound again, they get a
     /// VRAM copy again (QueuePromotions). Else the GPU kept reading them over PCIe (FPS 90 -> 55).
     std::vector<u8> group_demoted;
@@ -636,6 +661,30 @@ private:
     /// submission to finish on the GPU, ranges, nanoseconds in vkQueueBindSparse and the longest.
     std::atomic<u64> bind_calls{0}, bind_waits{0}, bind_ranges{0}, bind_ns{0}, bind_max_ns{0};
     std::atomic<u64> retry_resets{0}, retry_capped{0}, retry_ring{0}; ///< 60 s report (NoteDynamic)
+    /// Binds before submissions, those that waited for work still running and those on the bind queue, per
+    /// 30 s (ReportBinds); with BB_BIND_PACE the blocks moved without waiting, those that shared a wait, and those still queued.
+    std::atomic<u64> window_binds{0}, window_drains{0}, window_queue{0};
+    u64 paced_free = 0, paced_shared = 0, paced_waits = 0;
+    u32 bind_report_second = 0;
+    void ReportBinds(u32 now);
+    /// bbport BB_BIND_VERIFY=1: a block that changed its backing is copied out through the arena by the
+    /// first submission that sees the new one, and compared with the game's memory.
+    struct BindCheck {
+        u64 block;
+        bool in_place;
+        u64 tick = 0;
+        u32 slot = 0;
+        std::vector<u8> before; ///< the game's bytes when the copy was recorded
+    };
+    static constexpr u32 BindCheckSlots = 256;
+    std::vector<BindCheck> bind_checks_queued;
+    std::deque<BindCheck> bind_checks_sent;
+    std::vector<u32> bind_check_slots;
+    std::unique_ptr<Buffer> bind_check_buffer;
+    std::array<u64, 2> bind_checks_done{}, bind_checks_wrong{}; ///< [in place]
+    u64 bind_checks_skipped = 0, bind_check_worst = 0;
+    void QueueBindCheck(u64 block, bool in_place);
+    void ProcessBindChecks();
     u32 residency_report_second = 0;
     u64 residency_report_frame = 0;
     void ReportResidency(u32 now);

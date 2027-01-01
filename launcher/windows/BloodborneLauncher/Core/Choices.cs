@@ -34,11 +34,14 @@
             value == "fsr4" || (!fsr411Offered && value == "fsr411") ? "fsr" : value;
 
         /// <summary>frame_gen in bbport.ini: generated frames between the game's own (the engine's
-        /// vk_frame_generation.h; DLSS through NVIDIA Streamline, vk_streamline.h). Off by default.</summary>
+        /// vk_frame_generation.h; DLSS through NVIDIA Streamline, vk_streamline.h). Off by default. One FSR entry
+        /// ("fsr3"): the engine runs its built-in FSR 3.1 frame generation, or AMD's SDK one (engine\fsr_sdk,
+        /// vk_fsr_framegen.cpp) where that gives FSR 4 frame generation: a Radeon RX 9000 on Windows 11. "fsr", the
+        /// SDK on any GPU, is a bbport.ini value with no entry here.</summary>
         public static readonly Choice[] FrameGeneration =
         {
             new(L.T("Off"), "off"),
-            new("FSR 3.1 (2x)", "fsr3", L.T("Needs an upscaler. Not in menus, movies or with HDR output")),
+            new("FSR (2x)", "fsr3", L.T("Needs an upscaler. Not in menus, movies or with HDR output")),
             new("DLSS (NVIDIA RTX 40/50)", "dlss",
                 L.T("NVIDIA's frame generation with Reflex: 2x on RTX 40, up to 6x on RTX 50. Needs an upscaler and Hardware-accelerated GPU scheduling. Applied when the game starts")),
         };
@@ -238,6 +241,7 @@
             new("120 FPS", "120", L.T("For 120 Hz screens")),
             new("144 FPS", "144", L.T("For 144 Hz screens")),
             new(L.T("Uncapped"), "uncap", L.T("No frame-rate limit: the game's timing follows its frame rate. It can freeze at the end of a boss intro (Vicar Amelia's)")),
+            new(L.T("Custom"), Custom, L.T("Any frame limit from 30 to 1000 FPS: set it below. The timing is the uncapped one, held at your limit")),
             new(L.T("30 FPS (as on PS4)"), "30"),
         };
 
@@ -252,11 +256,21 @@
             new(L.T("The DLL's default"), "default", L.T("Whatever the included DLSS version picks for each quality mode")),
         };
 
+        /// <summary>The key that opens the port's in-game menu (bbport.ini menu_key, an SDL key name; Insert always works
+        /// too). Keys the game, the menu or the engine use are left out (engine: input/menu_key.h).</summary>
+        public static readonly Choice[] MenuKeys =
+        {
+            new("Insert", "Insert"), new("Home", "Home"), new("End", "End"), new("Page Up", "PageUp"),
+            new("Page Down", "PageDown"), new("Pause", "Pause"), new("Scroll Lock", "ScrollLock"),
+            new("F1", "F1"), new("F3", "F3"), new("F4", "F4"), new("F5", "F5"), new("F6", "F6"), new("F7", "F7"),
+            new("F8", "F8"), new("F9", "F9"), new("F10", "F10"), new("F12", "F12"),
+        };
+
         /// <summary>What opens the port's in-game settings menu (BB_OVERLAY_KEYS).</summary>
         public static readonly Choice[] OverlayKeys =
         {
-            new(L.T("Insert or L3 + R3"), "both", L.T("The keyboard's Insert key, or both sticks pressed on a controller")),
-            new(L.T("Insert only"), "insert", L.T("Pressing both sticks in a fight no longer opens it")),
+            new(L.T("Menu key or L3 + R3"), "both", L.T("The menu key (Insert unless you pick another), or both sticks pressed on a controller")),
+            new(L.T("Menu key only"), "insert", L.T("Pressing both sticks in a fight no longer opens it")),
             new(L.T("Off"), "off", L.T("The menu never opens; settings stay in the launcher and the game's PC menus")),
         };
 

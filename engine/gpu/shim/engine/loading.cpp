@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "loading.h"
 #include "engine_hooks.h"
+#include "frame_rate.h"
+#include "live_clock.h"
+#include "loading_rules.h"
 #include "bbport_platform.h"
 #include "bbport_settings.h"
 #include "dlss_rules.h"
@@ -26,7 +29,8 @@ constexpr std::size_t kPacerMode = 0xc, kPacerVblanks = 0x10, kPacerTarget = 0x1
 
 constexpr std::size_t kTargetStores[] = {0x2034840, 0x203485a, 0x203487e, 0x20348b3};
 constexpr std::uint8_t kTargetStore[] = {0x41, 0xc7, 0x44, 0x24, 0x18};
-constexpr float kLoadingTarget = 1.0f / 30.0f;
+float g_loading_target = 1.0f / LoadingRules::kGameFps; // 0 = unpaced (BB_LOADING_UNPACED=1)
+char g_pace_name[16] = "30fps";
 
 using Clock = std::chrono::steady_clock;
 std::uint8_t* g_image = nullptr;
@@ -34,6 +38,7 @@ std::atomic<bool> g_up{false};
 std::atomic<bool> g_requested{false}, g_world{false};
 bool g_asked = false; // the game's load request last frame (Tick, main thread)
 Clock::time_point g_started, g_load_began;
+double g_game_began = 0; // the game's own seconds at that moment
 std::uint64_t g_frames = 0;
 bool g_world_seen = false;
 bool g_fast_allowed = false, g_fast_set = false, g_fast_this_load = false;
@@ -60,7 +65,7 @@ void SetLoadingPace(bool on) {
     for (int i = 0; i < 4; ++i) {
         std::uint8_t* imm = g_image + kTargetStores[i] + sizeof kTargetStore;
         if (on) std::memcpy(&g_game_targets[i], imm, sizeof(float));
-        const float value = on ? kLoadingTarget : g_game_targets[i];
+        const float value = on ? g_loading_target : g_game_targets[i];
         WriteCode(imm, &value, sizeof value);
     }
     g_fast_set = on;
@@ -83,6 +88,10 @@ Pace PaceOf(std::uint64_t pacer) {
 void Install(std::uint8_t* image) {
     g_image = image;
     g_started = Clock::now();
+    const int loading_fps = LoadingRules::Fps(std::getenv("BB_LOADING_FPS"), std::getenv("BB_LOADING_UNPACED"), LiveClock::Active());
+    g_loading_target = LoadingRules::Target(loading_fps);
+    if (loading_fps > 0) std::snprintf(g_pace_name, sizeof g_pace_name, "%dfps", loading_fps);
+    else std::snprintf(g_pace_name, sizeof g_pace_name, "unpaced");
     const char* fast = std::getenv("BB_FAST_LOADING");
     const char* fps = std::getenv("BB_FPS");
     if (!fast || std::strcmp(fast, "1") != 0) return;
@@ -97,13 +106,15 @@ void Install(std::uint8_t* image) {
         }
     }
     g_fast_allowed = true;
-    std::printf("Loading: fast loading on (loading screens paced at 30 FPS)\n");
+    std::printf("Loading: fast loading on (loading screens: %s; BB_LOADING_FPS=%d..%d sets it)\n", g_pace_name,
+                LoadingRules::kGameFps, LoadingRules::kMaxFps);
 }
 
 bool ScreenUp() { return g_up.load(std::memory_order_relaxed); }
 bool Requested() { return g_requested.load(std::memory_order_relaxed); }
 bool WorldShown() { return g_world.load(std::memory_order_relaxed); }
-bool FastPace() { return g_fast_set; } // the main thread's (Tick and the Live FPS step both run on it)
+bool FastPace() { return g_fast_set; }
+float Target() { return g_loading_target; } // the main thread's (Tick and the Live FPS step both run on it)
 
 void Tick(std::uint64_t pacer) {
     if (!g_image) return;
@@ -136,9 +147,10 @@ void Tick(std::uint64_t pacer) {
 
     if (loading && !was) {
         g_load_began = now;
+        g_game_began = FrameRate::GameSeconds();
         g_frames = 0;
         const Pace p = PaceOf(pacer);
-        if (p.target != kLoadingTarget) g_target_before = p.target;
+        if (p.target != g_loading_target) g_target_before = p.target;
         std::printf("Loading: begins; pacer mode %u, %u vblank(s) a frame, target %.1f ms\n", p.mode, p.vblanks,
                     p.target * 1000.0f);
     } else if (!loading && was) {
@@ -146,16 +158,17 @@ void Tick(std::uint64_t pacer) {
         const bool cutscene = CutscenePlaying();
         float live = 0;
         if (g_fast_this_load && !cutscene && g_target_before > 0 && Peek(pacer + kPacerTarget, &live) &&
-            live == kLoadingTarget) {
+            live == g_loading_target) {
             *reinterpret_cast<volatile float*>(pacer + kPacerTarget) = g_target_before;
             std::printf("Loading: the frame pace back to %.1f ms (the loading pace stayed set)\n",
                         g_target_before * 1000.0f);
         }
+        const bool paced_load = g_fast_this_load;
         g_fast_this_load = false;
         const Pace p = PaceOf(pacer);
-        std::printf("Loading: %.2f s, %llu frames (%.1f ms each)%s; pacer mode %u, %u vblank(s), target %.1f ms\n",
-                    seconds, static_cast<unsigned long long>(g_frames),
-                    g_frames ? seconds * 1000.0 / double(g_frames) : 0.0, cutscene ? ", a cutscene follows" : "",
+        std::printf("Loading: %.2f s (%.0f ms), pace=%s, %llu frames (%.1f ms each), %.2f s of game time%s; pacer mode %u, %u vblank(s), target %.1f ms\n",
+                    seconds, seconds * 1000.0, paced_load ? g_pace_name : "game", static_cast<unsigned long long>(g_frames),
+                    g_frames ? seconds * 1000.0 / double(g_frames) : 0.0, FrameRate::GameSeconds() - g_game_began, cutscene ? ", a cutscene follows" : "",
                     p.mode, p.vblanks, p.target * 1000.0f);
     }
     if (world && !g_world_seen) {

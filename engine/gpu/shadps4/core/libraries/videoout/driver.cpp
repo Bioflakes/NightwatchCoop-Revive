@@ -20,6 +20,8 @@
 #include "common/assert.h"
 #include "bbport_platform.h"
 #include "lantern_pacing.h"
+#include "lantern_frame_gen_cap.h"
+#include "lantern_frame_gen_pacing.h"
 #include "frame_done_watch.h"
 #include "engine/live_clock.h"
 #include "bbport_toggles.h"
@@ -452,6 +454,20 @@ static void LogRam() {
                     mib(idle_bytes - last_idle_bytes),
                     static_cast<unsigned long long>(remade - last_remade),
                     mib(remade_bytes - last_remade_bytes));
+        const auto uses = [](int use) {
+            return static_cast<unsigned long long>(BbStats::gc_remade_uses[use].load());
+        };
+        // In all since the start. The uses are GcSuperseded::FirstUse's.
+        std::printf("GPU memory: old render targets freed: %llu (%llu MiB); made again: %llu "
+                    "cleared, %llu written, %llu with new game data; used before a full write: "
+                    "%llu read, %llu blended onto, %llu drawn over; %llu checks, %.1f ms, longest "
+                    "%.0f us\n",
+                    static_cast<unsigned long long>(BbStats::gc_superseded_freed.load()),
+                    mib(BbStats::gc_superseded_freed_bytes.load()), uses(0), uses(1), uses(2),
+                    uses(3), uses(4), uses(5),
+                    static_cast<unsigned long long>(BbStats::gc_superseded_checks.load()),
+                    double(BbStats::gc_superseded_ns.load()) / 1e6,
+                    double(BbStats::gc_superseded_max_ns.load()) / 1e3);
         last_remade = remade;
         last_remade_bytes = remade_bytes;
         last_evicted = evicted;
@@ -553,10 +569,12 @@ void VideoOutDriver::Flip(const Request& req) {
     {
         static auto last_flip = std::chrono::steady_clock::now();
         const u32 background_fps = Frontend::BackgroundFrameLimit();
+        // By the thread's own high resolution timer: Windows 11 ends plain sleeps on the 15.6 ms tick while the game has
+        // no visible window (minimised, covered), so 30 FPS became 21.
         if (background_fps && Frontend::WindowInBackground()) {
             const auto due = last_flip + std::chrono::nanoseconds(1000000000 / background_fps);
-            if (std::chrono::steady_clock::now() < due) {
-                std::this_thread::sleep_until(due);
+            if (const auto now = std::chrono::steady_clock::now(); now < due) {
+                LanternPacing::Sleep(due - now);
             }
         }
         last_flip = std::chrono::steady_clock::now();
@@ -1180,6 +1198,20 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
 
     Common::SetCurrentThreadName("shadPS4:PresentThread");
     Common::SetCurrentThreadRealtime(vblank_period);
+#ifdef _WIN32
+    // bbport (Supermedo 00092ba66 PresentThread): SetCurrentThreadRealtime does nothing on
+    // Windows, so the thread that times the flips ran at normal priority beside the game's busy
+    // threads and could wake milliseconds late for a frame's time (a late flip, then a short
+    // frame). Raised to highest, not time-critical as theirs: the audio device thread stays above
+    // it and the game's audio threads level with it. It only times flips (the presenting runs on
+    // bb:Present) and blocks between them; its spins are LanternPacing's, at most an eighth of a
+    // vblank and 1.5 ms, and a prompt wake-up shortens them. With BB_PRESENT_THREAD=0 it presents
+    // too, so it keeps normal priority. BB_PRESENT_PRIORITY=0: as before.
+    if (separate_swap && EmulatorSettingsImpl::Flag("BB_PRESENT_PRIORITY", true)) {
+        Common::SetCurrentThreadPriority(Common::ThreadPriority::VeryHigh);
+        std::printf("VideoOut: present thread at high priority (BB_PRESENT_PRIORITY=0: normal)\n");
+    }
+#endif
 
     Common::AccurateTimer timer{vblank_period};
 
@@ -1229,23 +1261,39 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
     // that. Only with the uncapped preset: the others (30, 60, 90, 120, 144) are fixed-timestep
     // patches whose game speed follows the flip rate, and a halved limit ran the game in slow
     // motion with twice the input lag (DLSS-G test, 60 FPS preset at 30).
+    // Nightwatch (Lantern a4b92fcc6, lantern_frame_gen_cap.h FixedRateLimit; BB_FG_CAP=0 turns it off): a fixed
+    // preset under the Live clock with the built-in FSR 3.1 runs the game at min(preset, refresh / 2), so every
+    // generated frame has a refresh of its own (60 on 60 Hz: 30 + 30 generated). The Live clock steps by the
+    // measured frame time, so the game keeps its speed, down to its longest step (max_dt_hz, 1/30 s): a share under
+    // that keeps the preset. Without the Live clock the preset's fixed step would run in slow motion (above), and
+    // DLSS keeps its Reflex limit (vk_streamline.cpp multiplies only the uncapped preset's back).
+    static const bool fixed_rate_cap = [] {
+        const char* env = std::getenv("BB_FG_CAP");
+        return !(env && env[0] == '0');
+    }();
     static const bool variable_timestep = [] {
         const char* fps = std::getenv("BB_FPS");
         return fps && std::string_view{fps} == "uncap";
     }();
     const auto effective_limit = [&] {
         const auto& s = BbSettings::Get();
-        if (!variable_timestep || !s.frame_gen_active.load(std::memory_order_relaxed)) {
+        if (!s.frame_gen_active.load(std::memory_order_relaxed)) {
             return base_limit;
         }
-        const u32 shown = u32(std::clamp(s.frame_gen_multiplier.load(std::memory_order_relaxed), 2,
-                                         BbSettings::FrameGenFramesMax + 1));
-        u32 limit = base_limit / shown;
-        const u32 refresh_share = Frontend::DisplayRefreshHz() / shown;
-        if (refresh_share >= 20 && s.frame_gen_cap.load(std::memory_order_relaxed)) {
-            limit = limit == 0 ? refresh_share : std::min(limit, refresh_share);
+        // The Live clock's longest step: a slower game rate runs in slow motion.
+        const int max_dt_hz = s.max_dt_hz.load(std::memory_order_relaxed);
+        const u32 lowest = max_dt_hz > 0 ? u32(max_dt_hz) : 30u;
+        if (!variable_timestep) {
+            if (!fixed_rate_cap || !s.frame_gen_cap.load(std::memory_order_relaxed) ||
+                !BbSettings::BuiltInFsr3FrameGen(s) || !BbEngine::LiveClock::Active()) {
+                return base_limit;
+            }
+            return LanternFrameGenCap::FixedRateLimit(base_limit, true, 2, Frontend::DisplayRefreshHz(), lowest);
         }
-        return limit == 0 ? base_limit : limit;
+        const int shown = std::clamp(s.frame_gen_multiplier.load(std::memory_order_relaxed), 2,
+                                     BbSettings::FrameGenFramesMax + 1);
+        return LanternFrameGenCap::Limit(base_limit, true, shown, Frontend::DisplayRefreshHz(),
+                                         s.frame_gen_cap.load(std::memory_order_relaxed), lowest);
     };
     auto next_flip = std::chrono::steady_clock::now();
     std::printf("VideoOut: vblank %u Hz, frame limit %u FPS, precise pacing %s\n",
@@ -1328,8 +1376,15 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
         // each slot sits just past a vblank, so every frame is shown for exactly N refreshes. A
         // cadence of its own drifts against the display's clock and its flips cross vblanks now
         // and then: a frame up a refresh longer, the next one shorter (judder at 60 FPS on 180 Hz).
-        // Not with Immediate (tearing, no vblank to wait for) or while frame generation paces the
-        // frames it adds; G-Sync and FreeSync refresh on the flips, and the watch reports nothing.
+        // Not with Immediate (tearing, no vblank to wait for) or while DLSS Frame Generation paces
+        // the frames it adds; G-Sync and FreeSync refresh on the flips, and the watch reports nothing.
+        // Nightwatch (Lantern a4b92fcc6, lantern_frame_gen_pacing.h; BB_FG_PACING=0 turns it off):
+        // kept with the built-in FSR 3.1, which places the real frame just past the vblank after the
+        // generated one's (FrameGenerator::WaitForRealSlot, BbSettings::frame_gen_locked_period_ns).
+        static const bool fg_pacing = [] {
+            const char* env = std::getenv("BB_FG_PACING");
+            return !(env && env[0] == '0');
+        }();
         const bool lock_allowed = LanternPacing::VblankPacing() &&
                                   EmulatorSettings.GetPresentMode() != "Immediate";
         bool locked = false;
@@ -1343,16 +1398,17 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
         const auto lock_to_vblank = [&] {
             std::optional<LanternPacing::VblankTime> vblank;
             const bool frame_gen = BbSettings::Get().frame_gen_active.load(std::memory_order_relaxed);
-            if (lock_allowed && frame_limit && !frame_gen) {
+            const bool fsr3_lock = fg_pacing && BbSettings::BuiltInFsr3FrameGen(BbSettings::Get());
+            if (LanternFrameGenPacing::LockWanted(lock_allowed, frame_limit, frame_gen, fsr3_lock)) {
                 vblank = LanternPacing::Vblank();
             }
             u32 refreshes = 0;
             double hz = 0;
             const double nominal = Frontend::DisplayRefreshHz();
-            Unlocked reason = !lock_allowed ? Unlocked::NotAllowed
-                              : !frame_limit ? Unlocked::NoLimit
-                              : frame_gen    ? Unlocked::FrameGen
-                                             : Unlocked::NoSteadyVblank;
+            Unlocked reason = !lock_allowed              ? Unlocked::NotAllowed
+                              : !frame_limit             ? Unlocked::NoLimit
+                              : frame_gen && !fsr3_lock  ? Unlocked::FrameGen
+                                                         : Unlocked::NoSteadyVblank;
             if (vblank && vblank->period.count() > 0) {
                 hz = 1e9 / double(vblank->period.count());
                 const double ratio = hz / double(frame_limit);
@@ -1405,10 +1461,14 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
                     flips.SetPeriod(pace_of());
                 }
                 locked = false;
+                BbSettings::Get().frame_gen_locked_period_ns.store(0, std::memory_order_relaxed);
                 return;
             }
             locked = true;
             flips.SetPeriod(vblank->period * refreshes);
+            // FSR 3.1 frame generation places its real frame by the locked period (WaitForRealSlot).
+            BbSettings::Get().frame_gen_locked_period_ns.store(
+                frame_gen ? static_cast<long long>(flips.Period().count()) : 0, std::memory_order_relaxed);
             // Past the vblank by more than the sixteenth of a period a flip may come early (Ready),
             // so an early flip is not shown a refresh sooner; at most half a refresh.
             const auto offset = std::min<std::chrono::nanoseconds>(
