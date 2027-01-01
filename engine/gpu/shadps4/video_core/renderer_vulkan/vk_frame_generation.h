@@ -53,9 +53,15 @@ public:
     [[nodiscard]] bool Enabled() const;
     /// bbport: DLSS Frame Generation chosen, and Streamline runs it on this GPU (vk_streamline.h).
     [[nodiscard]] static bool DlssWanted();
-    /// The upscaler's captures are wanted: FSR 3.1 or DLSS Frame Generation.
+    /// bbport (Lantern a4b92fcc6): the setting this session runs (FrameGenFsr while AMD's swapchain
+    /// runs, whatever the menu says now); the built-in FSR 3.1 one is wanted (also as the fallback
+    /// of FrameGenFsr); AMD FSR Frame Generation (vk_fsr_framegen) runs.
+    [[nodiscard]] static int SessionSetting();
+    [[nodiscard]] static bool BuiltInWanted();
+    [[nodiscard]] static bool FsrSdkWanted();
+    /// The upscaler's captures are wanted: FSR 3.1, DLSS or AMD FSR Frame Generation.
     [[nodiscard]] bool Capturing() const {
-        return Enabled() || DlssWanted();
+        return Enabled() || DlssWanted() || FsrSdkWanted();
     }
     /// The swapchain should have one more image (Enabled, also while idle in menus).
     [[nodiscard]] bool WantsExtraImage() const {
@@ -95,6 +101,8 @@ public:
         /// bbport: a DLSS Frame Generation job (no FSR context; Record does nothing with it),
         /// with the camera of its frame for DLSS-G's constants.
         bool dlss = false;
+        /// bbport: with dlss, the job goes to AMD FSR Frame Generation (FsrFrameGen) instead of DLSS-G.
+        bool sdk = false;
         CameraMotion::Matrices camera{};
     };
     /// PrepareFrame (draw thread): a job when this frame can have a generated one; else the
@@ -133,11 +141,14 @@ public:
     }
     /// A real frame with a generated one arrived: whether to show the generated one now.
     bool ShouldPresentGenerated();
-    /// After the generated frame was presented at `shown`: waits until the real one's slot.
+    /// After the generated frame was presented at `shown`: waits until the real one's slot (just
+    /// past the next vblank while flips are locked to the display, else half a game frame).
     void WaitForRealSlot(Clock::time_point shown);
-    /// After every real frame: its arrival (`start`, before the generated one) and whether a
-    /// generated one was shown. Measures the game's interval, the overload guard, the stats.
-    void OnRealPresented(Clock::time_point start, bool generated_shown, bool generated_made);
+    /// After every real frame: its arrival (`start`, before the generated one), whether a
+    /// generated one was made, presented (`generated_shown`) and reached the swapchain
+    /// (`generated_reached`). Measures the game's interval, the overload guard, the stats.
+    void OnRealPresented(Clock::time_point start, bool generated_shown, bool generated_made,
+                         bool generated_reached);
 
 private:
     /// `fsr`: with the FSR 3.1 context (DLSS Frame Generation needs only the captures).
@@ -202,6 +213,9 @@ private:
     double interval_ms = 0.0;   ///< smoothed game frame interval
     double load_avg = 0.0;      ///< hitch-tolerant average of (present cycle / interval)
     u32 over_frames = 0;
+    float reached_pct = -1.0f;  ///< generated frames that reached the swapchain (FPS counter)
+    int slot_by_vblank = -1;    ///< how the last real frame was placed (1 vblank, 0 timer; logged on change)
+    int slot_reports = 0;
     // BB_FRAME_STATS (5 s windows).
     Clock::time_point stats_start{};
     u32 stats_real = 0, stats_shown = 0, stats_dropped_backlog = 0, stats_not_made = 0;

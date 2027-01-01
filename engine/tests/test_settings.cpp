@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+#include <atomic>
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
@@ -8,7 +9,9 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include "gpu/shim/bbport_settings.h"
+#include "gpu/shim/input/ini_bindings.h"
 #include "gpu/shadps4/video_core/renderer_vulkan/lighting_rules.h"
 
 static std::string Read(const char* path) {
@@ -191,6 +194,9 @@ int main() {
     BbSettings::Load();
     auto& s = BbSettings::Get();
     assert(s.upscaler == BbSettings::UpscalerFsr3 && !s.show_fps && s.menu_x < 0.0f);
+    assert(!s.show_fps_clock && !s.show_fps_vram);  // the counter's Clock and Video memory lines start off
+    s.show_fps_clock = true;
+    s.show_fps_vram = true;
     s.show_fps = true;
     s.upscaler = BbSettings::UpscalerFsr411;
     s.menu_x = 0.625f;
@@ -204,6 +210,7 @@ int main() {
     assert(saved.find("menu_pos=0.6250,0.1250\n") != std::string::npos);
     assert(saved.find("upscaler=fsr3") == std::string::npos);
     assert(saved.find("fullscreen=1\n") != std::string::npos);
+    assert(saved.find("show_fps_clock=1\n") != std::string::npos && saved.find("show_fps_vram=1\n") != std::string::npos);
 
     s.menu_x = -1.0f;
     s.menu_y = -1.0f;
@@ -452,6 +459,19 @@ int main() {
     BbSettings::Load();
     assert(s.frame_gen == BbSettings::FrameGenFsr3 && s.reflex == BbSettings::ReflexOn &&
            s.render_scale == BbSettings::RenderScaleMax);
+    // AMD FSR Frame Generation (frame_gen=fsr, Lantern a4b92fcc6): read, and needs a restart to switch to or away from.
+    { std::ofstream file(path); file << "frame_gen=fsr\n"; }
+    BbSettings::Load();
+    assert(s.frame_gen == BbSettings::FrameGenFsr && s.startup_frame_gen == BbSettings::FrameGenFsr);
+    assert(std::string(BbSettings::FrameGenNames[BbSettings::FrameGenFsr]) == "fsr");
+    assert(BbSettings::FrameGenNeedsRestart(BbSettings::FrameGenFsr, BbSettings::FrameGenOff, false));
+    assert(!BbSettings::FrameGenNeedsRestart(BbSettings::FrameGenFsr3, BbSettings::FrameGenFsr, false));
+    assert(BbSettings::FrameGenNeedsRestart(BbSettings::FrameGenFsr3, BbSettings::FrameGenFsr, true));
+    assert(!BbSettings::FrameGenNeedsRestart(BbSettings::FrameGenFsr, BbSettings::FrameGenFsr, true));
+    // The one FSR entry on a GPU that took AMD's SDK for it: choosing it again is no change, leaving it is.
+    assert(!BbSettings::FrameGenNeedsRestart(BbSettings::FrameGenFsr3, BbSettings::FrameGenFsr3, true));
+    assert(BbSettings::FrameGenNeedsRestart(BbSettings::FrameGenOff, BbSettings::FrameGenFsr3, true));
+    assert(!BbSettings::FrameGenNeedsRestart(BbSettings::FrameGenFsr3, BbSettings::FrameGenOff, false));
     // Native+ (hdr_mode=nativeplus; the earlier psychov30 read and written back as nativeplus).
     { std::ofstream file(path); file << "hdr=1\nhdr_mode=psychov30\nhdr_tonemapper=4\n"
         "hdr_exposure=1.25\nhdr_scene_grading=75\nhdr_bloom=40\n"; }
@@ -653,6 +673,16 @@ int main() {
     assert(!s.absolution);
     assert(bb_test_setenv("BB_ABSOLUTION", "") == 0);
     s.absolution = false;
+    // Smooth menus: off by default, saved and read back, BB_SMOOTH_MENUS over the file
+    assert(!s.smooth_menus);
+    s.smooth_menus = true;
+    BbSettings::Save();
+    assert(Read(path).find("smooth_menus=1\n") != std::string::npos);
+    s.smooth_menus = false;
+    BbSettings::Load();
+    assert(s.smooth_menus);
+    s.smooth_menus = false;
+    BbSettings::Save();
     // visy 0.8.1 loading speed-ups: fast_fades and load_workers ON by default, saved and read back
     assert(s.fast_fades && s.load_workers);
     s.fast_fades = false;
@@ -896,6 +926,71 @@ int main() {
         d.effects[EffectModernSsr] = false;
         Load();
         assert(d.graphics_ssr_intensity == 2.5f && d.effects[EffectModernSsr]);
+    }
+    {
+        static BbInputConfig::Items live{{"bind.roll", "Space"}, {"bind.interact", "E"}};
+        BbInputConfig::RegisterBindings([](BbInputConfig::Items& out) { out = live; });
+        BbSettings::Get().pc_controls = true;
+        { std::ofstream file(path); file << "pc_controls=0\nbind.roll=Q\nbind.interact=E\n"; }
+        BbSettings::Save();
+        assert(Read(path).find("pc_controls=0\n") != std::string::npos);
+        assert(Read(path).find("bind.roll=Q\n") != std::string::npos);
+        live[1].second = "F";
+        BbSettings::Save();
+        assert(Read(path).find("bind.roll=Q\nbind.interact=F\n") != std::string::npos);
+        { std::ofstream file(path); file << "bind.interact=R\n"; }
+        BbSettings::Save();
+        assert(Read(path).find("bind.interact=R\n") != std::string::npos);
+        assert(Read(path).find("bind.roll=") == std::string::npos);
+        live[1].second = "E";
+        BbSettings::Save();
+        assert(Read(path).find("bind.interact=E\n") != std::string::npos);
+        BbInputConfig::RegisterBindings(nullptr);
+    }
+    {   // Only the launcher edits these; a save by the running game keeps its choice.
+        BbSettings::Save();
+        { std::ofstream file(path); file << "menu_key=F1\nitem_keys_use=1\n"; }
+        BbSettings::Get().item_keys_use = false;
+        BbSettings::Save();
+        assert(Read(path).find("menu_key=F1\n") != std::string::npos);
+        assert(Read(path).find("item_keys_use=1\n") != std::string::npos);
+    }
+#ifdef _WIN32
+    {   // The launcher has the file open for a moment: the save waits for it instead of getting lost.
+        { std::ofstream file(path); file << "camera_controls=0\n"; }
+        BbSettings::Get().camera_controls = true;
+        std::atomic<bool> open{false};
+        std::thread reader([&] {
+            std::ifstream file(path);
+            open = true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        });
+        while (!open) std::this_thread::yield();
+        BbSettings::Save();
+        reader.join();
+        assert(Read(path).find("camera_controls=1\n") != std::string::npos);
+    }
+#endif
+    {   // Small particles: -1 (the default) is on under TAA and FSR 4 only; 0 and 1 hold under every upscaler.
+        using namespace BbSettings;
+        auto& d = Get();
+        const int kept = d.upscaler;
+        assert(Values{}.particle_mask == -1);
+        const auto on = [&](int mask, int upscaler) {
+            d.particle_mask = mask;
+            d.upscaler = upscaler;
+            return d.ParticleMaskOn();
+        };
+        for (const int u : {UpscalerTaa, UpscalerFsr4, UpscalerFsr411, UpscalerFsr}) assert(on(-1, u) && !on(0, u));
+        for (const int u : {UpscalerOff, UpscalerFsr3, UpscalerDlss}) assert(!on(-1, u) && on(1, u));
+        for (const char* line : {"particle_mask=-1\n", "particle_mask=0\n", "particle_mask=1\n"}) {
+            { std::ofstream file(path); file << line; }
+            Load();
+            Save();
+            assert(Read(path).find(line) != std::string::npos);
+        }
+        d.particle_mask = -1;
+        d.upscaler = kept;
     }
     std::filesystem::remove(temporary);
     std::puts("PASS: settings save keeps other keys, menu position");

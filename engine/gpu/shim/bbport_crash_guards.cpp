@@ -1,17 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // HUD text and sound crash guards (visy 0.8.0 aed502bfb, from droogie/bbhost, GPL-3.0-or-later: 7fea28a, 4b18a86,
-// 46b2f8c, 8551763, 3e609c7, 4d9fb54, f1d4fa3). visy's sections 4 and 5 of his bbport_stability.cpp with the stub
+// 46b2f8c, 8551763, 3e609c7, 4d9fb54, f1d4fa3; e6ec6fa ours). visy's sections 4 and 5 of his bbport_stability.cpp with the stub
 // helpers they use, as a file of their own (our tree has no bbport_stability; as bbport_gx_query_guard.cpp). Each site
 // is compared byte for byte with the 1.09 code first; a site that differs is left alone with a log line. Switches
 // (default on):
 //   BB_SF_MOVIE_LOCK=0     the game's HUD update (+0x1bf7c20) runs without its movie's lock (the game's own)
+//   BB_SF_HUD_FIRST_LOCK=0 a new HUD's first update runs without that lock, as before 0.3.5 beta 1
 //   BB_SF_TEXT_GUARD=0     a text shown before its layout exists is not guarded (+0x12d5e0 / +0x12df80)
 //   BB_FMOD_RING_GUARD=0   a sound freed while still in FMOD's sound ring is not taken out first (+0xdab3a0)
 //   BB_MOVIE_DRAW_WAIT=0   the attract movie's frame draw / close (+0x28fe7c0 / +0x28fe2e0) do not wait for GXRenderThread
-//   BB_SF_MESH_GUARD=0     a UI mesh fill into a buffer with no memory (+0x10b3406, +0x11df6b) is not skipped
+//   BB_SF_MESH_GUARD=0     a UI mesh fill into a buffer with no memory (+0x10b3406, +0x11df72) is not skipped
 //   BB_FACEGEN_LOCK=0      a face job's removal does not wait for FaceGenMan's worker (+0x184b921 tries the lock again)
 //   BB_FACEGEN_GUARD=0     a face job whose part data is released (+0x18562ba) is run again (null read at +0x18562dc)
+//   BB_ARENA_GUARD=0       a render command the frame arena had no memory for (+0x21d5b35, +0x2199303) is not dropped
+//   BB_ARENA_FAIL_TEST=N   test aid (off by default): every N-th pass of the +0x2199303 guard drops its command
 #include "bbport_crash_guards.h"
+#include "bbport_arena_guard_logic.h"
 #include "bbport_scaleform_logic.h"
 #include "bbport_fmod_logic.h"
 #include "bbport_facegen_logic.h"
@@ -238,11 +242,16 @@ bool WriteBranch(u64 off, u8 opcode, u64 stub, std::size_t pad) {
 //     lock (+0x38, a recursive mutex over the scePthreadMutex at +0x40). BB_SF_MOVIE_LOCK=0: off.
 //     The update now takes that mutex too: a stub in front of it finds the item's movie the way the
 //     update itself does first (+0x1adb8a0: the movie handle at +0x20, whose method 0 returns the
-//     movie; +0x1cfb0 lets that reference go), the movie's wrapper among the Advance jobs seen, and
-//     calls the original under the mutex. A thread that holds it already runs as is; a wait past
+//     movie; +0x1cfb0 lets that reference go), the movie's wrapper by the same handle, and
+//     calls the original under the mutex. (The wrapper used to be looked up among the Advance jobs
+//     seen, so a new HUD's first update, once a loading screen, ran without the lock; bbhost e6ec6fa.
+//     The lookup stays for a handle that names none, and with BB_SF_HUD_FIRST_LOCK=0.) A thread that
+//     holds it already runs as is; a wait past
 //     100 ms runs as the game does, counted. Lock order: the game runs the update itself on the main
 //     thread only while holding data_5994200, which NextCapture also takes before +0x38; Advance
-//     never takes it.
+//     never takes it, and no direct call leads from the update to it (its virtual calls not followed).
+//     bbhost waits up to ten seconds for the lock; ours stays at 100 ms, so that an order nobody
+//     thought of costs a hitch, not a hang.
 //  b. A text changed after a capture's propagate pass is published with its layout-changed flag set
 //     and no layout, and the text cache node's transform update (+0x12d5e0) reads +0x1c of the null
 //     layout (fault at +0x12d6c0). BB_SF_TEXT_GUARD=0: off. A text node whose displayed data has no
@@ -269,13 +278,14 @@ constexpr u64 kMovieRelease = 0x1cfb0;
 constexpr u8 kMovieReleasePrologue[] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x56, 0x53};
 constexpr u64 kHudItemMovie = 0x20; // the item's movie handle
 constexpr u64 kWrapperMovie = 0x18, kWrapperMutex = 0x40;
+constexpr u64 kWrapperVtable = 0x5356a00;
 
 BbScaleform::WrapperEntry sf_entries[BbScaleform::kWrapperTableSize];
 BbScaleform::WrapperTable sf_table{sf_entries, BbScaleform::kWrapperTableSize};
 BbScaleform::WaitSet sf_waiting;
 std::atomic<u64> sf_runs{0}, sf_waits{0}, sf_wait_us{0}, sf_wait_max{0}, sf_timeouts{0}, sf_no_wrapper{0}, sf_already{0},
-    sf_no_mutex{0}, sf_skipped{0}, sf_marked{0}, sf_unmarked{0};
-bool sf_lock_on = false, sf_guard_on = false;
+    sf_no_mutex{0}, sf_first{0}, sf_skipped{0}, sf_marked{0}, sf_unmarked{0};
+bool sf_lock_on = false, sf_first_on = false, sf_guard_on = false;
 
 bool GameReads(u64 a, std::size_t) { return a >= 0x10000; }
 bool Mapped(u64 a, std::size_t n) { return a >= 0x10000 && runtime_memory_is_mapped(std::uintptr_t(a), n) != 0; }
@@ -306,13 +316,9 @@ void SfReport();
 using GetMovieFn = void(BB_SYSV*)(u64* out, u64 handle);
 using ReleaseFn = void(BB_SYSV*)(u64 movie);
 
-/// The item's movie as its handle's method 0 gives it (a Ptr<Movie> through rdi), the reference that
+/// The movie of the item's handle as the handle's method 0 gives it (a Ptr<Movie> through rdi), the reference that
 /// call took let go again: the handle keeps its own.
-u64 HudMovie(u64 item) {
-    if (item < 0x10000) {
-        return 0;
-    }
-    const u64 handle = Rd64(item + kHudItemMovie);
+u64 HandleMovie(u64 handle) {
     if (handle < 0x10000) {
         return 0;
     }
@@ -331,10 +337,11 @@ u64 HudMovie(u64 item) {
 /// The HUD update's stub, before the original: takes the movie wrapper's mutex when it can. Returns the
 /// mutex slot to give back afterwards (SfHudUnlock), or 0.
 BB_SYSV u64 SfHudLock(u64 item) {
-    const u64 movie = HudMovie(item);
-    BbScaleform::WrapperEntry* e = movie ? BbScaleform::TableFind(sf_table, movie) : nullptr;
-    const u64 w = e ? e->wrapper.load(std::memory_order_acquire) : 0;
-    if (!w || !Mapped(w + kWrapperMovie, 8) || Rd64(w + kWrapperMovie) != movie) {
+    const u64 handle = item >= 0x10000 ? Rd64(item + kHudItemMovie) : 0;
+    const u64 movie = HandleMovie(handle);
+    const auto [w, first] = BbScaleform::FindHudWrapper(sf_table, handle, movie, reinterpret_cast<u64>(image) + kWrapperVtable,
+                                                        sf_first_on, Mapped);
+    if (!w) {
         if (sf_no_wrapper.fetch_add(1, std::memory_order_relaxed) == 0) {
             std::printf("Stability: sf lock: the HUD update ran before its movie's Advance job was seen (movie %#llx): "
                         "it runs as the game has it until then\n", ull(movie));
@@ -360,6 +367,13 @@ BB_SYSV u64 SfHudLock(u64 item) {
                             ull(movie), ull(w));
             } else if (n == 10000 || n == 100000 || n % 1000000 == 0) {
                 SfReport(); // the game is often ended without a normal exit: a running tally
+            }
+            if (first) {
+                const u64 firsts = sf_first.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (LogThis(firsts)) {
+                    std::printf("Stability: sf lock: a new HUD's first update runs under its movie's lock (movie %#llx, "
+                                "wrapper %#llx, %llu so far)\n", ull(movie), ull(w), ull(firsts));
+                }
             }
         }
         break;
@@ -423,11 +437,11 @@ BB_SYSV void SfTextChanged(u64 node, u64 changes) {
 
 void SfReport() {
     if (sf_lock_on && (sf_runs || sf_timeouts || sf_no_wrapper || sf_already)) {
-        std::printf("Stability: sf lock: the HUD update ran %llu time(s) under its movie's lock; %llu waited (%llu us in "
+        std::printf("Stability: sf lock: the HUD update ran %llu time(s) under its movie's lock (%llu a new HUD's first); %llu waited (%llu us in "
                     "all, longest %llu us), %llu waited past %llu ms and ran without it; %llu before its movie's Advance "
                     "job was seen, %llu with the lock held already, %llu without a usable mutex; movie table: %llu "
                     "entries taken again, %llu movies left out\n",
-                    ull(sf_runs), ull(sf_waits), ull(sf_wait_us), ull(sf_wait_max), ull(sf_timeouts),
+                    ull(sf_runs), ull(sf_first), ull(sf_waits), ull(sf_wait_us), ull(sf_wait_max), ull(sf_timeouts),
                     ull(BbScaleform::kLockWaitUs / 1000), ull(sf_no_wrapper), ull(sf_already), ull(sf_no_mutex),
                     ull(sf_table.reused.load()), ull(sf_table.left_out.load()));
     }
@@ -815,6 +829,9 @@ bool InstallMovieWait() {
 // co-op crashed three times with that pointer null (memcpy to 0x20), mostly at the host's lamp travel.
 // The cause of the null buffer is not traced (no dump); a fill whose destination lies in the null page
 // is skipped (to the function's epilogue at +0x10b349f), so that mesh misses its draw data once.
+// The "null page" is all of the low 4 GB: the data pointer is the mesh's place in a chunk of 0xc0000 bytes (+0x33f310;
+// the size is set at +0x33cc9f) added to the chunk's base, so with a null base it is any number up to that size. The
+// runtime gives the guest no memory below 0x800000000. (Until 0.3.5 beta 1 the limit was 0x10000.)
 //
 // The batch loop that calls it (+0x11dee0) has a second branch for meshes whose vertices are
 // converted (+0x11df30, NW-a08f4da: a host crashed there as the glyph screen opened): it maps the
@@ -823,18 +840,27 @@ bool InstallMovieWait() {
 // (+0xe5c00; null write at +0xe5abc), then copies the indices (+0xe6430). With the vertex pointer
 // in the null page both copies are skipped: the loop goes on at +0x11df1d, where the first branch
 // does the same bookkeeping (next mesh, offsets), with r12d and [rbp-0x1e0] set as that code has them.
+// The buffer is mapped once a batch: a later mesh finds [rbp-0x1c8] set and jumps (+0x11df41) over the map call to
+// +0x11df72. The check sits there, where both ways meet, so every converted mesh passes it once. (Before, it sat at
+// +0x11df6b, behind the map call only: after a mesh skipped at 0x6250 the next one was written there, NW-4838380.)
 // ======================================================================================
 constexpr u64 kMeshFillAdd = 0x10b3406;  // add r13, [rbp-0x50]; mov [rbp-0x50], r13
 constexpr u8 kMeshFillAddBytes[] = {0x4c, 0x03, 0x6d, 0xb0, 0x4c, 0x89, 0x6d, 0xb0};
 constexpr u64 kMeshFillNext = 0x10b340e; // and rbx, -2
 constexpr u64 kMeshFillEnd = 0x10b349f;  // the stack check and epilogue
 constexpr u8 kMeshFillEndBytes[] = {0x48, 0x8b, 0x05}; // mov rax, [rip + ...]
-constexpr u64 kBatchMapLoad = 0x11df6b; // mov rcx, [rbp-0x1c8] (after the map call)
-constexpr u8 kBatchMapLoadBytes[] = {0x48, 0x8b, 0x8d, 0x38, 0xfe, 0xff, 0xff};
-constexpr u64 kBatchMapCall = 0x11df65; // call [rax+0x78]; mov r8, r12
-constexpr u8 kBatchMapCallBytes[] = {0xff, 0x50, 0x78, 0x4d, 0x89, 0xe0};
-constexpr u64 kBatchConvert = 0x11df72; // mov [rbp-0x1e0], r8: the converting copy's set-up
+// mov [rbp-0x1ec], r12d; mov rcx, [rbp-0x1c8]; test rcx, rcx; jne +0x11df72: the pointer of the batch's first map
+constexpr u64 kBatchMapped = 0x11df30;
+constexpr u8 kBatchMappedBytes[] = {0x44, 0x89, 0xa5, 0x14, 0xfe, 0xff, 0xff, 0x48, 0x8b, 0x8d,
+                                    0x38, 0xfe, 0xff, 0xff, 0x48, 0x85, 0xc9, 0x75, 0x2f};
+constexpr u64 kBatchMapCall = 0x11df65; // call [rax+0x78]; mov r8, r12; mov rcx, [rbp-0x1c8]
+constexpr u8 kBatchMapCallBytes[] = {0xff, 0x50, 0x78, 0x4d, 0x89, 0xe0, 0x48, 0x8b, 0x8d, 0x38, 0xfe, 0xff, 0xff};
+constexpr u64 kBatchConvert = 0x11df72; // mov [rbp-0x1e0], r8: the converting copy's set-up, both ways
 constexpr u8 kBatchConvertBytes[] = {0x4c, 0x89, 0x85, 0x20, 0xfe, 0xff, 0xff};
+constexpr u64 kBatchConvertNext = kBatchConvert + sizeof(kBatchConvertBytes); // mov [rbp-0x1d1], r14b
+constexpr u8 kBatchConvertNextBytes[] = {0x44, 0x88, 0xb5, 0x2f, 0xfe, 0xff, 0xff};
+static_assert(kBatchMapped + sizeof(kBatchMappedBytes) + kBatchMappedBytes[sizeof(kBatchMappedBytes) - 1] == kBatchConvert);
+static_assert(kBatchMapCall + sizeof(kBatchMapCallBytes) == kBatchConvert);
 constexpr u64 kBatchNext = 0x11df1d;    // lea rax, [r15+0x44]; add r15, 0x48; jmp +0x11dffc
 constexpr u8 kBatchNextBytes[] = {0x49, 0x8d, 0x47, 0x44, 0x49, 0x83, 0xc7, 0x48, 0xe9, 0xd2, 0x00, 0x00, 0x00};
 std::atomic<u64> mesh_skipped{0};
@@ -863,10 +889,11 @@ bool InstallMeshGuard() {
     }
     const u64 base = reinterpret_cast<u64>(image);
     Emitter e = NewStub();
-    e.Bytes({0x4c, 0x03, 0x6d, 0xb0});                   // add r13, [rbp-0x50]
-    e.Bytes({0x49, 0x81, 0xfd, 0x00, 0x00, 0x01, 0x00}); // cmp r13, 0x10000
-    e.Bytes({0x72, 0x09});                               // jb skip (over the next 9 bytes)
-    e.Bytes({0x4c, 0x89, 0x6d, 0xb0});                   // mov [rbp-0x50], r13
+    e.Bytes({0x4c, 0x03, 0x6d, 0xb0}); // add r13, [rbp-0x50]
+    e.Bytes({0x4c, 0x89, 0xe8});       // mov rax, r13 (rax: the map call's, written next at +0x10b3416)
+    e.Bytes({0x48, 0xc1, 0xe8, 0x20}); // shr rax, 32
+    e.Bytes({0x74, 0x09});             // jz skip (over the next 9 bytes)
+    e.Bytes({0x4c, 0x89, 0x6d, 0xb0}); // mov [rbp-0x50], r13
     e.JmpTo(base + kMeshFillNext);
     // skip: only callee-saved registers and the frame are live here (the call before clobbered the rest).
     e.SaveVolatile();
@@ -884,21 +911,22 @@ bool InstallMeshGuard() {
 
 /// The converting branch of the batch loop: both copies skipped when the map gave no memory.
 bool InstallBatchFillGuard() {
-    if (!MatchesBytes(kBatchMapLoad, kBatchMapLoadBytes, sizeof(kBatchMapLoadBytes)) ||
+    if (!MatchesBytes(kBatchMapped, kBatchMappedBytes, sizeof(kBatchMappedBytes)) ||
         !MatchesBytes(kBatchMapCall, kBatchMapCallBytes, sizeof(kBatchMapCallBytes)) ||
         !MatchesBytes(kBatchConvert, kBatchConvertBytes, sizeof(kBatchConvertBytes)) ||
+        !MatchesBytes(kBatchConvertNext, kBatchConvertNextBytes, sizeof(kBatchConvertNextBytes)) ||
         !MatchesBytes(kBatchNext, kBatchNextBytes, sizeof(kBatchNextBytes))) {
-        std::printf("Stability: sf mesh: guest +0x%llx is not the expected code; left alone\n", ull(kBatchMapLoad));
+        std::printf("Stability: sf mesh: guest +0x%llx is not the expected code; left alone\n", ull(kBatchConvert));
         return false;
     }
     const u64 base = reinterpret_cast<u64>(image);
     Emitter e = NewStub();
-    e.Bytes({0x48, 0x8b, 0x8d, 0x38, 0xfe, 0xff, 0xff}); // mov rcx, [rbp-0x1c8]
-    e.Bytes({0x48, 0x81, 0xf9, 0x00, 0x00, 0x01, 0x00}); // cmp rcx, 0x10000
-    e.Bytes({0x72, 0x05});                               // jb skip (over the next 5 bytes)
-    e.JmpTo(base + kBatchConvert);
-    // skip: r8 holds the mesh's vertex offset again (+0x11df68); the rest is callee-saved or the frame.
     e.Bytes({0x4c, 0x89, 0x85, 0x20, 0xfe, 0xff, 0xff}); // mov [rbp-0x1e0], r8 (read at +0x11e007)
+    e.Bytes({0x48, 0x89, 0xc8});                         // mov rax, rcx (rax: written next at +0x11df80)
+    e.Bytes({0x48, 0xc1, 0xe8, 0x20});                   // shr rax, 32 (the flags are written before they are read)
+    e.Bytes({0x74, 0x05});                               // jz skip (over the next 5 bytes)
+    e.JmpTo(base + kBatchConvertNext);
+    // skip: what the loop goes on with is callee-saved or in the frame.
     e.SaveVolatile();
     e.Bytes({0x48, 0x89, 0xcf}); // mov rdi, rcx
     e.CallAbs(reinterpret_cast<const void*>(&MeshSkipped));
@@ -910,7 +938,7 @@ bool InstallBatchFillGuard() {
         std::printf("Stability: sf mesh: no stub space; left alone\n");
         return false;
     }
-    return WriteBranch(kBatchMapLoad, 0xe9, stub, sizeof(kBatchMapLoadBytes) - 5);
+    return WriteBranch(kBatchConvert, 0xe9, stub, sizeof(kBatchConvertBytes) - 5);
 }
 
 // ======================================================================================
@@ -1089,7 +1117,190 @@ bool InstallFaceGenGuard() {
     return true;
 }
 
+// ======================================================================================
+// 7. Laurence cutscene hang (Supermedo / Jin-Gu "Laurence Cutscene Hang Fix"). A job function
+// (+0x1067f60) takes a context slot from a pool (call +0x1056920 into [r14+0x120]) and gives it
+// back (call +0x1056990) only when its two follow-up calls succeed. Each failed job leaks a
+// slot; once the pool is empty the main thread and the Havok workers spin forever (the black
+// screen at the start of the Laurence fight). The two failure jumps (+0x106800a jmp, +0x106803f
+// jne, both to the function's exit at +0x1068092) now land on the release code at +0x1068078:
+// the 29 bytes at +0x1068075 become `xor r15d,r15d` first (so the success path still returns 0
+// and the failure paths keep r15d = 1), then mov rsi,[r14+0x120]; mov rdi,r12; call +0x1056990;
+// and `and qword [r14+0x120],0` (same effect as the old mov-0, 8 bytes).
+// All three sites are written or none. BB_LAURENCE_GUARD=0: off (original bytes).
+// ======================================================================================
+constexpr u64 kLaurJmp = 0x106800a, kLaurJne = 0x106803f, kLaurTail = 0x1068075;
+
+bool InstallLaurenceGuard() {
+    static const u8 tail_new[29] = {0x45, 0x31, 0xff, 0x49, 0x8b, 0xb6, 0x20, 0x01, 0x00, 0x00,
+                                    0x4c, 0x89, 0xe7, 0xe8, 0x09, 0xe9, 0xfe, 0xff, 0x49, 0x83,
+                                    0xa6, 0x20, 0x01, 0x00, 0x00, 0x00, 0x0f, 0x1f, 0x00};
+    const bool ok = Matches(kLaurJmp, {0xe9, 0x83, 0x00, 0x00, 0x00}) && Matches(kLaurJne, {0x75, 0x51}) &&
+                    Matches(kLaurTail, {0x49, 0x8b, 0xb6, 0x20, 0x01, 0x00, 0x00, 0x4c, 0x89, 0xe7, 0xe8, 0x0c, 0xe9, 0xfe,
+                                        0xff, 0x49, 0xc7, 0x86, 0x20, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x45, 0x31,
+                                        0xff}) &&
+                    CallsTo(kLaurTail + 10, 0x1056990);
+    if (!ok) {
+        std::printf("Stability: laurence: the job at guest +0x1067f60 is not the expected code; left alone\n");
+        return false;
+    }
+    // jmp rel32 -> +0x1068078 and jne rel8 -> +0x1068078; then the new tail.
+    image[kLaurJmp + 1] = 0x69;
+    image[kLaurJmp + 2] = image[kLaurJmp + 3] = image[kLaurJmp + 4] = 0x00;
+    image[kLaurJne + 1] = 0x37;
+    std::memcpy(image + kLaurTail, tail_new, sizeof(tail_new));
+    std::printf("Stability: laurence: a failed job gives its slot back (guard installed)\n");
+    return true;
+}
+
+// ======================================================================================
+// 8. Render commands built in frame memory that could not be allocated (visy 08eb45856 and 231a0965f, his sections 3
+// and 3b; the host crash at +0x2199310 of the first co-op playtest, docs/party/playtest1_triage.md). A frame context's
+// arena (+0xe45560(frameCtx + 0x78, size, 16)) returns NULL once the frame's linear allocator is used up; that one is
+// 1 MiB here instead of the game's 256 KiB (start/patches.cpp, BB_RENDER_POOLS). BB_ARENA_GUARD=0: both guards off.
+//  a. +0x21d5a80 (a render command's copy) takes 0x4d0 bytes and copies the command into them with no NULL check. After
+//     the arena lock is released (+0x21d5b35, r13 = the allocation) a NULL skips the copy and the command's submission
+//     (+0x21b4b00, a tail call) and returns (the epilogue at +0x21d5aca, which the function's early exit uses as well).
+//  b. +0x2198fd0 (the frame flip / post-process command builder): +0x2199266 takes 0x20 bytes and checks them,
+//     +0x21992fb takes 0x10 and writes through them at once (`mov [r12 + 8], r13` after the unlock). The guard replaces
+//     the unlock's first two instructions (+0x2199303, 10 bytes): a NULL runs the unlock and skips the command's fill
+//     and submission to +0x2199346, the code after it.
+// The command is dropped for a frame, with a log line. BB_ARENA_FAIL_TEST=N (test aid, off by default): every N-th pass
+// of guard b drops its command as if the arena had returned NULL.
+// ======================================================================================
+constexpr u64 kGuardSite = 0x21d5b35;
+constexpr u64 kGuardNext = 0x21d5b3a;
+constexpr u64 kGuardExit = 0x21d5aca;
+std::atomic<u64> commands_dropped{0};
+
+BB_SYSV void CommandDropped(u64 frame_ctx, u64 command, u64 site) {
+    const u64 n = commands_dropped.fetch_add(1, std::memory_order_relaxed);
+    if (n < 8 || (n & 1023) == 0) {
+        std::printf("Stability: render command 0x%llx dropped (#%llu): frame context 0x%llx's arena returned NULL "
+                    "(guest +0x%llx)\n",
+                    ull(command), ull(n + 1), ull(frame_ctx), ull(site));
+        std::fflush(stdout);
+    }
+}
+
+bool InstallArenaGuard() {
+    // call 0xe45560; mov r13, rax; (unlock) mov rax, [r14 + 0xc8]; mov rdi, r12; call [rax + 0x28];
+    // mov edx, 0x398; mov rdi, r13; mov rsi, rbx; call memcpy - and the epilogue.
+    if (!Matches(0x21d5b20, {0xe8, 0x3b, 0xfa, 0xc6, 0xfe, 0x49, 0x89, 0xc5, 0x49, 0x8b, 0x86, 0xc8, 0x00, 0x00, 0x00,
+                             0x4c, 0x89, 0xe7, 0xff, 0x50, 0x28, 0xba, 0x98, 0x03, 0x00, 0x00, 0x4c, 0x89, 0xef, 0x48,
+                             0x89, 0xde, 0xe8, 0x33, 0x8a, 0x9e, 0x00}) ||
+        !Matches(kGuardExit, {0x48, 0x83, 0xc4, 0x08, 0x5b, 0x41, 0x5c, 0x41, 0x5d, 0x41, 0x5e, 0x41, 0x5f, 0x5d, 0xc3}) ||
+        !Matches(0x21d5a80, {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x50})) {
+        std::printf("Stability: arena guard: guest +0x%llx is not the expected code; left alone\n", ull(kGuardSite));
+        return false;
+    }
+    Emitter e = NewStub();
+    e.Bytes({0x4d, 0x85, 0xed});                   // test r13, r13
+    e.Bytes({0x74, 0x0a});                         // jz .null
+    e.Bytes({0xba, 0x98, 0x03, 0x00, 0x00});       // mov edx, 0x398
+    e.JmpTo(reinterpret_cast<u64>(image) + kGuardNext);
+    // .null: the stack is as after the prologue (push rbp .. push rax); the epilogue returns.
+    e.SkipRedZone();
+    e.SaveVolatile();
+    e.Bytes({0x4c, 0x89, 0xf7}); // mov rdi, r14 (the frame context)
+    e.Bytes({0x48, 0x89, 0xde}); // mov rsi, rbx (the command)
+    e.Bytes({0xba});             // mov edx, the call site
+    e.U32(0x21d5b20);
+    e.CallAbs(reinterpret_cast<const void*>(&CommandDropped));
+    e.RestoreVolatile();
+    e.BackRedZone();
+    e.JmpTo(reinterpret_cast<u64>(image) + kGuardExit);
+    return WriteBranch(kGuardSite, 0xe9, PlaceStub(e), 0);
+}
+
+constexpr u64 kGuard2Site = 0x2199303;
+constexpr u64 kGuard2Call = 0x219930d; // call [rax + 0x28], the unlock
+constexpr u64 kGuard2Skip = 0x2199346; // mov byte [r15 + 0x3ab], 0: after the submission
+std::atomic<u64> fail_test_passes{0};
+u64 fail_test_every = 0;
+volatile u8 fail_test_now = 0;
+
+BB_SYSV void ArenaFailTest() {
+    const u64 n = fail_test_passes.fetch_add(1, std::memory_order_relaxed);
+    fail_test_now = BbStability::FailTestHit(n, fail_test_every) ? 1 : 0;
+}
+
+bool InstallArenaGuard2() {
+    // lea rdi, [rbx + 0x78]; mov esi, 0x10; mov edx, 0x10; call 0xe45560; mov r12, rax;
+    // mov rax, [rbx + 0xc8]; mov rdi, r14; call [rax + 0x28]; mov [r12 + 8], r13 ... mov rdx, r12;
+    // call 0x21b4b00; mov byte [r15 + 0x3ab], 0.
+    if (!Matches(0x21992ed, {0x48, 0x8d, 0x7b, 0x78, 0xbe, 0x10, 0x00, 0x00, 0x00, 0xba, 0x10, 0x00, 0x00, 0x00}) ||
+        !CallsTo(0x21992fb, 0xe45560) ||
+        !Matches(0x2199300, {0x49, 0x89, 0xc4, 0x48, 0x8b, 0x83, 0xc8, 0x00, 0x00, 0x00, 0x4c, 0x89, 0xf7, 0xff, 0x50,
+                             0x28, 0x4d, 0x89, 0x6c, 0x24, 0x08}) ||
+        !Matches(0x219933e, {0x4c, 0x89, 0xe2}) || !CallsTo(0x2199341, 0x21b4b00) ||
+        !Matches(kGuard2Skip, {0x41, 0xc6, 0x87, 0xab, 0x03, 0x00, 0x00, 0x00})) {
+        std::printf("Stability: arena guard: guest +0x%llx is not the expected code; left alone\n", ull(kGuard2Site));
+        return false;
+    }
+    if (const char* e = std::getenv("BB_ARENA_FAIL_TEST")) {
+        fail_test_every = std::strtoull(e, nullptr, 10);
+    }
+    Emitter e = NewStub();
+    std::size_t jz_null = 0, jnz_null = 0;
+    if (fail_test_every) {
+        e.SkipRedZone();
+        e.SaveVolatile();
+        e.CallAbs(reinterpret_cast<const void*>(&ArenaFailTest));
+        e.RestoreVolatile();
+        e.BackRedZone();
+        e.Bytes({0x49, 0xbb}); // movabs r11, &fail_test_now (r11 is dead here: between two calls)
+        e.U64(reinterpret_cast<u64>(&fail_test_now));
+        e.Bytes({0x41, 0x80, 0x3b, 0x00}); // cmp byte [r11], 0
+        e.Bytes({0x75, 0x00});             // jnz .null
+        jnz_null = e.size - 1;
+    }
+    e.Bytes({0x4d, 0x85, 0xe4}); // test r12, r12
+    e.Bytes({0x74, 0x00});       // jz .null
+    jz_null = e.size - 1;
+    e.Bytes({0x48, 0x8b, 0x83, 0xc8, 0x00, 0x00, 0x00}); // mov rax, [rbx + 0xc8]
+    e.Bytes({0x4c, 0x89, 0xf7});                         // mov rdi, r14
+    e.JmpTo(reinterpret_cast<u64>(image) + kGuard2Call);
+    // .null: unlock, log, skip the fill and the submission. The stack is the function's, as at the call.
+    const std::size_t null_at = e.size;
+    e.code[jz_null] = u8(null_at - (jz_null + 1));
+    if (jnz_null) {
+        e.code[jnz_null] = u8(null_at - (jnz_null + 1));
+    }
+    e.Bytes({0x48, 0x8b, 0x83, 0xc8, 0x00, 0x00, 0x00}); // mov rax, [rbx + 0xc8]
+    e.Bytes({0x4c, 0x89, 0xf7});                         // mov rdi, r14
+    e.Bytes({0xff, 0x50, 0x28});                         // call [rax + 0x28]
+    e.SkipRedZone();
+    e.SaveVolatile();
+    e.Bytes({0x48, 0x89, 0xdf}); // mov rdi, rbx (the frame context)
+    e.Bytes({0x31, 0xf6});       // xor esi, esi (no command: it got no memory; r12 is the saved stack here)
+    e.Bytes({0xba});             // mov edx, the call site
+    e.U32(0x21992fb);
+    e.CallAbs(reinterpret_cast<const void*>(&CommandDropped));
+    e.RestoreVolatile();
+    e.BackRedZone();
+    e.JmpTo(reinterpret_cast<u64>(image) + kGuard2Skip);
+    return WriteBranch(kGuard2Site, 0xe9, PlaceStub(e), 10 - 5);
+}
+
 } // namespace
+
+bool MovieLockOn() { return sf_lock_on; }
+
+int MovieLock(std::uint64_t movie) {
+    const int none = int(BbScaleform::LockResult::kNoMutex);
+    BbScaleform::WrapperEntry* e = sf_lock_on && movie ? BbScaleform::TableFind(sf_table, movie) : nullptr;
+    const u64 w = e ? e->wrapper.load(std::memory_order_acquire) : 0;
+    if (!w || !Mapped(w + kWrapperMovie, 8) || Rd64(w + kWrapperMovie) != movie) {
+        return none;
+    }
+    void** slot = reinterpret_cast<void**>(w + kWrapperMutex);
+    const int rc = runtime_guest_mutex_acquire(slot, 0, nullptr);
+    if (BbScaleform::MustRelease(rc)) {
+        runtime_guest_mutex_release(slot);
+    }
+    return rc;
+}
 
 void PatchImage(unsigned char* guest_image, std::uint64_t size) {
     image = guest_image;
@@ -1099,6 +1310,8 @@ void PatchImage(unsigned char* guest_image, std::uint64_t size) {
     auto note = [&](const std::string& s) { active += active.empty() ? s : ", " + s; };
     sf_lock_on = On("BB_SF_MOVIE_LOCK") && stub_page && InstallHudLock();
     note(std::string("sf-movie-lock ") + (sf_lock_on ? "on" : "off"));
+    sf_first_on = sf_lock_on && On("BB_SF_HUD_FIRST_LOCK");
+    note(std::string("sf-hud-first-lock ") + (sf_first_on ? "on" : "off"));
     sf_guard_on = On("BB_SF_TEXT_GUARD") && stub_page && InstallTextGuard();
     note(std::string("sf-text-guard ") + (sf_guard_on ? "on" : "off"));
     const bool fmod_ring = On("BB_FMOD_RING_GUARD") && stub_page && InstallFmodGuard();
@@ -1117,6 +1330,12 @@ void PatchImage(unsigned char* guest_image, std::uint64_t size) {
     note(std::string("facegen-lock ") + (face_lock ? "on" : "off"));
     note(std::string("facegen-guard ") + (face_guard ? "on" : "off") +
          (face_guard && face_test_delay_ms ? " (race test " + std::to_string(face_test_delay_ms) + " ms)" : ""));
+    const bool laurence_on = On("BB_LAURENCE_GUARD") && InstallLaurenceGuard();
+    note(std::string("laurence-guard ") + (laurence_on ? "on" : "off"));
+    const bool arena_copy = On("BB_ARENA_GUARD") && stub_page && InstallArenaGuard();
+    const bool arena_flip = On("BB_ARENA_GUARD") && stub_page && InstallArenaGuard2();
+    note(std::string("arena-guard ") + (arena_copy && arena_flip ? "on" : arena_copy || arena_flip ? "partly on" : "off") +
+         (arena_flip && fail_test_every ? " (fail test 1/" + std::to_string(fail_test_every) + ")" : ""));
     if (sf_lock_on || sf_guard_on || fmod_ring || movie_wait_on || mesh_guard || batch_guard) {
         std::atexit([] {
             SfReport();

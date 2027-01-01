@@ -42,6 +42,7 @@ fi
 # GPU library (shadPS4 video core + drivers), built by CMake into out/gpu/libbbgpu.so.
 # BB_PGO: generate (instrumented build that writes pgo/ while the game runs), use, off.
 # Default: use the profile in pgo/ when there is one. BB_LTO=OFF disables link-time optimization.
+# BB_HARDENING: fast (for a release build), extensive, debug: the C++ library's own checks; default none.
 # Clang (Windows CLANG64) writes pgo/default_*.profraw: merged here into pgo/default.profdata,
 # which the "use" build reads (GCC: pgo/*.gcda, read as they are).
 mkdir -p pgo
@@ -72,6 +73,7 @@ fi
 # file:line with llvm-symbolizer, and compiling and linking take much less time.
 gpu_config=(-G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBB_PGO="$pgo" -DBB_LTO="${BB_LTO:-ON}"
             -DBB_PGO_DIR="$PWD/pgo" -DBB_MARCH="${BB_MARCH:-}"
+            -DBB_HARDENING="${BB_HARDENING:-none}"
             "-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O2 -gline-tables-only -DNDEBUG"
             "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O2 -gline-tables-only -DNDEBUG")
 # Configured once per set of options (ninja itself reruns CMake when a CMakeLists.txt changes).
@@ -79,7 +81,7 @@ if [[ ! -f out/gpu/build.ninja || $(cat out/gpu/bb-configure.txt 2>/dev/null) !=
     cmake -S gpu -B out/gpu "${gpu_config[@]}" >/dev/null
     printf '%s' "${gpu_config[*]}" > out/gpu/bb-configure.txt
 fi
-echo "GPU library: PGO $pgo, LTO ${BB_LTO:-ON}, march ${BB_MARCH:-default}"
+echo "GPU library: PGO $pgo, LTO ${BB_LTO:-ON}, march ${BB_MARCH:-default}, library checks ${BB_HARDENING:-none}"
 # A failed GPU build must stop here: an older libbbgpu.so would otherwise be used silently.
 if ! ninja -C out/gpu ${BB_JOBS:+-j "$BB_JOBS"} bbgpu bb-engine-assets bb-shader-lab bb-zstdpack > out/gpu-build.log 2>&1; then
     grep -v '^\[' out/gpu-build.log | tail -40 >&2
@@ -99,12 +101,15 @@ gpu_cache_sources() {
         gpu/shadps4/video_core/cache_storage.cpp gpu/shadps4/video_core/cache_storage.h \
         gpu/shadps4/video_core/renderer_vulkan/liverpool_to_vk.* gpu/shadps4/video_core/renderer_vulkan/vk_*pipeline* \
         gpu/shadps4/video_core/renderer_vulkan/pipeline_cache_blob.h gpu/shadps4/video_core/renderer_vulkan/vk_object_motion.* \
+        gpu/shadps4/video_core/renderer_vulkan/motion_target.h \
         -type f \( -name '*.cpp' -o -name '*.h' -o -name '*.inc' \) | LC_ALL=C sort
 }
 # The shader capture (shader_recompiler/native/capture.*, BB_SHADER_CAPTURE) and the shader lab's
 # override (Info::lab_flat) store nothing in the caches: their files and one-line hooks are left out.
+# So does the saved shader record memo (shim/engine/saved_meta_memo.h, BB_META_MEMO): its one-line hooks
+# in cache_storage.cpp only answer reads from memory.
 gpu_cache_sources | grep -v -E 'vk_(graphics|compute)_pipeline\.cpp$|vk_pipeline_common\.(cpp|h)$|pipeline_compile_queue\.h$|native/capture\.(cpp|h)$' |
-    xargs cat | tr -d '\r' | grep -v -E 'Shader::Native::Capture|shader_recompiler/native/capture\.h|lab_flat|fetch_override' |
+    xargs cat | tr -d '\r' | grep -v -E 'Shader::Native::Capture|shader_recompiler/native/capture\.h|lab_flat|fetch_override|SavedMetaMemo::|engine/saved_meta_memo\.h' |
     sed -E 's#^[[:space:]]*//.*$##; s/[[:space:]]+$//' | grep -v '^$' |
     sha256sum | cut -c1-16 > out/gpu-cache.id
 # The identity as earlier engines computed it (whole files): a cache stamped with it for these same
@@ -159,9 +164,9 @@ fi
 # program: it runs before bb-probe's DLLs are found, and replaces the Python scripts.
 # NW_VERSION: the repo's VERSION text; a mod's nightwatch.json "requires" is checked against it (start/features.h).
 nw_version=$(head -n 1 ../VERSION | tr -d '\r\n')
-if [[ -n $windows ]] && [[ ! -f out/bb-start.exe || -n $(find start src/nightwatch.rc src/nightwatch.manifest ../VERSION -newer out/bb-start.exe -print -quit) ]]; then
+if [[ -n $windows ]] && [[ ! -f out/bb-start.exe || -n $(find start gpu/restart_cover.h src/nightwatch.rc src/nightwatch.manifest ../VERSION -newer out/bb-start.exe -print -quit) ]]; then
     "${CXX:-clang++}" -std=c++20 -DNW_VERSION="\"$nw_version\"" -O2 -Wall -Wextra -Wno-deprecated-declarations -Wno-missing-field-initializers \
-        -municode -static start/*.cpp out/nightwatch.res -lz -lexpat -lbcrypt -o out/bb-start.exe
+        -municode -static start/*.cpp out/nightwatch.res -lz -lexpat -lbcrypt -lgdi32 -o out/bb-start.exe
     echo "Built $PWD/out/bb-start.exe"
 fi
 # The map baker (Windows): the launcher runs it once to compile the player's generated maps.

@@ -25,7 +25,6 @@ const char* const kScaledBase = "90 FPS++";
 const char* const kSprint = "Sprint Fix (High FPS)";
 const char* const kIntelTonemap = "Intel Black Tonemap Fix";
 const char* const kSfxWorkaround = "Intel 12th Gen+ SFX workaround";
-const char* const kHeapPatch = "Increased Graphics Heap Sizes";
 // The game's MAIN heap size (heap budget table 0x4736d40, row 1, entry 0). See where it is written.
 constexpr std::uint64_t kMainHeap = 0x4736dc0;
 constexpr std::uint64_t kMainHeapPs4 = 0x20c00000, kMainHeapGrown = 0x40000000;
@@ -92,8 +91,6 @@ const std::vector<std::tuple<std::string, const char*, const char*>>& Effects() 
 // before settings_rev 2 applies nothing: the game turns it into 0 at its first start.
 const std::map<std::string, std::string> kModelLod{
     {"-2", "Model LOD -2 (Highest)"}, {"1", "Model LOD 1 (Lower)"}, {"2", "Model LOD 1 (Lower)"}};
-// Every model LOD patch stays the engine's to set, so a patch file cannot turn -2 or 2 on.
-const char* const kModelLodPatches[] = {"Model LOD -2 (Highest)", "Model LOD 1 (Lower)", "Model LOD 2 (Lowest)"};
 const std::set<std::string> kDefaultOff{"effect_chromatic_aberration", "effect_dof", "effect_motion_blur", "effect_game_aa"};
 const std::set<std::string> kBloodborneIds{"CUSA00207", "CUSA00208", "CUSA00299", "CUSA00900", "CUSA01363",
                                            "CUSA03014", "CUSA03023", "CUSA03173", "CUSA03179"};
@@ -399,12 +396,11 @@ struct FrameTimeGroup {
 
 void FrameTimeCode(const Bytes& elf, const Segments& segments, const std::map<std::string, std::string>& settings,
                    Writes& writes, std::vector<std::string>& names, bool live) {
-    if (live) {
-        // The Deltatime base reads the measured frame time in the cloth, plant and motion code itself
-        // (it rewrites the jump drag's site too): ours on top would correct the same steps twice.
-        Log("Patches: steady cloth, plant sway and jump drag left out: the Live FPS base steps them");
-        return;
-    }
+    // The Deltatime base reads the measured frame time in the cloth, plant and motion code itself (it
+    // rewrites the jump drag's site too): ours on top would correct the same steps twice. Only the steady
+    // cloth time stays: the base hands the cloth each frame's raw time, so uneven frames kick it (a Verlet
+    // step moves a particle by its last frame's movement, whatever that frame's length).
+    if (live) Log("Patches: steady cloth, plant sway and jump drag left out: the Live FPS base steps them");
     const bool page_free =
         std::any_of(segments.ranges.begin(), segments.ranges.end(), [](const auto& r) { return r.second == kPatchCodeEnd; }) &&
         std::none_of(segments.ranges.begin(), segments.ranges.end(), [](const auto& r) {
@@ -416,6 +412,7 @@ void FrameTimeCode(const Bytes& elf, const Segments& segments, const std::map<st
     }
     bool cloth_time = false;
     for (const FrameTimeGroup& group : kFrameTimeGroups) {
+        if (live && std::string_view(group.env) != "BB_CLOTH_TIME") continue;
         if (Env(group.env, "") == "0" || (group.setting && Setting(settings, group.setting).value_or("1") == "0")) {
             Log("Patches: %s off (%s=0)", group.name, group.setting ? group.setting : group.env);
             continue;
@@ -436,6 +433,7 @@ void FrameTimeCode(const Bytes& elf, const Segments& segments, const std::map<st
         for (const FrameTimeSite& w : group.writes) writes.emplace_back(w.at, FromHex(w.hex));
         names.push_back(group.name);
         if (std::string_view(group.env) == "BB_CLOTH_TIME") cloth_time = true;
+        if (live) Log("Patches: %s on with the Live FPS base (%s=0 turns it off)", group.name, group.env);
     }
 }
 
@@ -930,7 +928,7 @@ PatchResult CompilePatches(const PatchRequest& request) {
     if (Env("BB_INTEL_TONEMAP_FIX", "") == "1" && !has(kIntelTonemap)) names.push_back(kIntelTonemap);
     if (Env("BB_SFX_WORKAROUND", "") == "1" && !has(kSfxWorkaround)) names.push_back(kSfxWorkaround);
     if (has("Restore Debug Menu (READ NOTES)")) {
-        const fs::path font = request.game / "dvdroot_ps4" / "font";
+        const fs::path font = request.game / "dvdroot_ps4" / "adhoc" / "font";  // adhoc:/font, as the patch reads it
         std::string missing;
         std::error_code error;
         for (const char* n : {"DbgFont14h.ccm", "DbgFont14h.tpf"})
@@ -942,7 +940,7 @@ PatchResult CompilePatches(const PatchRequest& request) {
         // the menu (as the patch note and the launcher's hint say), never a refused start. In co-op the party patch hash
         // then differs from players who have it, and the join refusal names the debug menu.
         if (!missing.empty()) {
-            Log("Patches: debug menu left out: it needs the font files %s in dvdroot_ps4\\font, in the game folder "
+            Log("Patches: debug menu left out: it needs the font files %s in dvdroot_ps4\\adhoc\\font, in the game folder "
                 "or in an enabled mod (Mods page).%s The fonts: https://www.nexusmods.com/bloodborne/mods/253",
                 missing.c_str(),
                 unpacked ? " The installed mod has the font unpacked (a DbgFont14h-tpf-dcx folder): repack it with "

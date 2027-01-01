@@ -24,6 +24,7 @@
 #include <cstring>
 #include <functional>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -226,6 +227,85 @@ static void test_service() {
     CHECK(has_event(events(s, "GuestB"), "peer_deactivated"));
     CHECK(int_of(call(s, "Host", "signaling_resolve", obj({{"OnlineId", "GuestC"}})), "ResKind", 0) != 0);
     std::printf("service: ok\n");
+}
+
+// F5: the host game's cooperator count falls while a member's link is in an outage. A silent member's membership ends
+// only when it must be the one that went, not when somebody else left.
+static void test_cooperators_dropped() {
+    using Names = std::set<std::string>;
+    PartyHostService s;
+    long long room = 0;
+    std::string sid;
+    const auto open_room = [&](std::initializer_list<const char*> guests) {
+        json::Value made = call(s, "Host", "create_room", obj({{"OnlineId", "Host"}, {"MaxMembers", 5}}));
+        room = int_of(made, "RoomId", 0);
+        sid = str_of(made, "SessionId");
+        for (const char* g : guests) CHECK(int_of(call(s, g, "join_room", obj({{"RoomId", room}})), "ResKind", -1) == 0);
+    };
+    const auto in_room = [&](const char* who) {
+        PartyHostService::RoomView rv;
+        return s.room_of(who, &rv) && static_cast<long long>(rv.room_id) == room;
+    };
+    // A is silent, B leaves with its own LeaveRoom (the room hears it before the count falls): A stays.
+    open_room({"A", "B"});
+    call(s, "B", "leave_room", obj({{"SessionId", sid}, {"MemberId", 3}}));
+    CHECK(s.cooperators_dropped(1, Names{"A"}, Names{}).empty() && in_room("A"));
+    // Then our game drops A too: nobody is counted any more.
+    CHECK(s.cooperators_dropped(0, Names{"A"}, Names{}) == std::vector<std::string>{"A"} && !in_room("A"));
+    CHECK(has_event(events(s, "Host"), "room_member_left", 2));
+    // A is silent and B's game crashed (still in the room, not known to be in the world): A stays.
+    open_room({"A", "B"});
+    CHECK(s.cooperators_dropped(1, Names{"A"}, Names{}).empty() && in_room("A") && in_room("B"));
+    // Our game dropped A while B plays on: B accounts for the one still counted.
+    CHECK(s.cooperators_dropped(1, Names{"A"}, Names{"B"}) == std::vector<std::string>{"A"});
+    CHECK(!in_room("A") && in_room("B"));
+    // Both silent (the host's own outage): the first drop does not say which, the second ends both.
+    open_room({"A", "B"});
+    CHECK(s.cooperators_dropped(1, Names{"A", "B"}, Names{}).empty() && in_room("A") && in_room("B"));
+    CHECK(s.cooperators_dropped(0, Names{"A", "B"}, Names{}).size() == 2 && !in_room("A") && !in_room("B"));
+    CHECK(in_room("Host"));
+    std::printf("cooperators dropped in an outage: ok\n");
+}
+
+// A heartbeat timeout held by a load gives one fresh period when the hold ends, and only then: a heartbeat after the
+// hold, or a new membership, ends the claim to it.
+static void test_held_heartbeat() {
+    PartyHostService s;
+    std::int64_t now = 1000000;
+    bool loading = false;
+    s.set_clock([&] { return now; });
+    s.set_loading_query([&](const std::string& id) { return id == "Guest" && loading; });
+    json::Value made = call(s, "Host", "create_room", obj({{"OnlineId", "Host"}}));
+    const std::string sid = str_of(made, "SessionId");
+    const auto join = [&] {
+        return int_of(call(s, "Guest", "join_room", obj({{"RoomId", int_of(made, "RoomId", 0)}})), "MemberId", 0);
+    };
+    const auto beat = [&](const char* who, long long mid) {
+        CHECK(int_of(call(s, who, "heartbeat", obj({{"SessionId", sid}, {"MemberId", mid}})), "InRoom", 0) == 1);
+    };
+    const auto later = [&](int ms) {  // the host itself always beats
+        now += ms;
+        beat("Host", 1);
+        s.tick();
+    };
+    long long mid = join();
+    loading = true;
+    later(16000);
+    CHECK(s.room_of("Guest", nullptr));  // held
+    loading = false;
+    beat("Guest", mid);  // back before the next tick
+    later(16000);        // unrelated: 16 s without a heartbeat or a hold
+    CHECK(!s.room_of("Guest", nullptr));
+    // Held, then it leaves and joins again: the new membership starts clean.
+    mid = join();
+    loading = true;
+    later(16000);
+    call(s, "Guest", "leave_room", obj({{"SessionId", sid}, {"MemberId", mid}}));
+    loading = false;
+    join();
+    later(16000);
+    CHECK(!s.room_of("Guest", nullptr));
+    std::printf("held heartbeat timeout: ok\n");
 }
 
 // --- guest callbacks --------------------------------------------------------------------------
@@ -778,7 +858,65 @@ static void test_remote_guest() {
     CHECK(rg.on_link_event(R"({"EventId":1,"Name":"guest_invite","HostAddr":"127.0.0.1"})") == 1);  // resend
     CHECK(rg.on_link_event(R"({"EventId":2,"Name":"room_closed"})") == 2);
     CHECK(got.size() == 2 && got[0] == "guest_invite:198.51.100.4" && got[1] == "room_closed:");
+    // Leave (this game plays on alone), the host restarts, Rejoin: a new link to a host that counts from 1 again. Its
+    // first events reach the game, each once.
+    rg.set_solo(true);
+    got.clear();
+    CHECK(rg.set_solo(false));
+    rg.set_rpc([](const char*, const std::string&, std::string&, std::string&, int) { return false; });
+    CHECK(rg.on_link_event(R"({"EventId":1,"Name":"guest_invite","HostAddr":"127.0.0.1","HostPort":9307})") == 1);
+    CHECK(rg.on_link_event(R"({"EventId":1,"Name":"guest_invite","HostAddr":"127.0.0.1"})") == 1);  // resend
+    CHECK(rg.on_link_event(R"({"EventId":2,"Name":"room_member_joined"})") == 2);
+    CHECK(got.size() == 2 && got[0] == "guest_invite:198.51.100.4" && got[1] == "room_member_joined:");
+    rg.stop_events();
     std::printf("remote guest seam: ok\n");
+}
+
+// The wait for the party link (BB_PARTY_LOGIN_WAIT, 1 s in this test). wait_ready blocks until the link is there, so
+// what a request reads after it is as new as the link (NW-d57380c: a second game on one PC takes the next party port;
+// its context_start, built before the port was open and sent after the wait, named the configured port). Once the
+// wait ran out a request fails at once, and a retry hold counts one retry per request.
+static void test_remote_guest_wait() {
+    using namespace std::chrono;
+    {
+        bbnet::party::RemoteGuest rg;
+        std::atomic<int> port{9307};  // the configured port, until the game opens its own
+        std::thread link([&] {
+            std::this_thread::sleep_for(milliseconds(150));
+            port = 9308;
+            rg.set_rpc([](const char*, const std::string&, std::string& out, std::string&, int) {
+                out = "{}";
+                return true;
+            });
+        });
+        std::string err;
+        CHECK(rg.wait_ready(err) && port == 9308);
+        json::Value reply;
+        CHECK(rg.rpc("heartbeat", obj({}), reply, err, 100));
+        link.join();
+    }
+    {
+        bbnet::party::RemoteGuest rg;
+        std::string err;
+        json::Value reply;
+        auto t0 = steady_clock::now();
+        CHECK(!rg.wait_ready(err) && err == "no party link");
+        CHECK(steady_clock::now() - t0 >= milliseconds(900));
+        CHECK(rg.link_wait_expired());
+        t0 = steady_clock::now();
+        err.clear();
+        CHECK(!rg.rpc("heartbeat", obj({}), reply, err, 100) && err == "no party link");
+        CHECK(steady_clock::now() - t0 < milliseconds(500));
+        rg.set_retry_holds(true);
+        std::thread off([&] {
+            std::this_thread::sleep_for(milliseconds(150));
+            rg.set_retry_holds(false);
+        });
+        CHECK(!rg.rpc("heartbeat", obj({}), reply, err, 100));
+        off.join();
+        CHECK(rg.retries_after_wait() == 1);
+    }
+    std::printf("remote guest link wait: ok\n");
 }
 
 // A guest whose party link reached the host on its LAN address (LAN code / LAN fallback): the
@@ -788,7 +926,7 @@ static void test_remote_guest() {
 static void test_remote_guest_lan() {
     bbnet::party::RemoteGuest rg;
     PartyHostService svc;
-    svc.set_host_endpoint("HostVisy", "89.27.12.144", 9307);
+    svc.set_host_endpoint("HostVisy", "203.0.113.7", 9307);
     rg.set_rpc([&](const char* kind, const std::string& rq, std::string& out, std::string& e, int) {
         json::Value v, r;
         if (!json::parse(rq, v, e)) return false;
@@ -799,18 +937,18 @@ static void test_remote_guest_lan() {
     call(svc, "HostVisy", "context_start",
          obj({{"OnlineId", "HostVisy"}, {"SignalingAddr", "192.168.1.112"}, {"SignalingPort", 9307}}));
     call(svc, "HostVisy", "signaling_update",
-         obj({{"OnlineId", "HostVisy"}, {"MappedAddr", "89.27.12.144"}, {"MappedPort", 9307}}));
+         obj({{"OnlineId", "HostVisy"}, {"MappedAddr", "203.0.113.7"}, {"MappedPort", 9307}}));
     json::Value made = call(svc, "HostVisy", "create_room", obj({{"OnlineId", "HostVisy"}}));
     json::Value reply;
     std::string err;
     // Before the fix-up the host's record says its public address.
     CHECK(rg.ok_call("signaling_resolve", obj({{"OnlineId", "HostVisy"}}), reply, err));
-    CHECK(str_of(reply, "Addr") == "89.27.12.144");
+    CHECK(str_of(reply, "Addr") == "203.0.113.7");
     // Public link (an Internet guest): unchanged.
     rg.set_host_online_id("HostVisy");
-    rg.set_host_endpoint(bbnet::party::ip_parse("89.27.12.144"), 9307, false);
+    rg.set_host_endpoint(bbnet::party::ip_parse("203.0.113.7"), 9307, false);
     CHECK(rg.ok_call("signaling_resolve", obj({{"OnlineId", "HostVisy"}}), reply, err));
-    CHECK(str_of(reply, "Addr") == "89.27.12.144");
+    CHECK(str_of(reply, "Addr") == "203.0.113.7");
     // LAN link: the host's LAN address, in signaling_resolve and the join_room records.
     rg.set_host_endpoint(bbnet::party::ip_parse("192.168.1.112"), 9307, false);
     CHECK(rg.ok_call("signaling_resolve", obj({{"OnlineId", "HostVisy"}}), reply, err));
@@ -829,20 +967,20 @@ static void test_remote_guest_lan() {
     CHECK(rg.ok_call("signaling_resolve", obj({{"OnlineId", "Other"}}), reply, err));
     CHECK(str_of(reply, "Addr") == "203.0.113.9");
     // A VPN link outside the private ranges (Radmin 26/8, Hamachi 25/8): the VPN address too.
-    rg.set_host_endpoint(bbnet::party::ip_parse("26.18.40.7"), 9307, false);
+    rg.set_host_endpoint(bbnet::party::ip_parse("26.0.0.7"), 9307, false);
     CHECK(rg.ok_call("signaling_resolve", obj({{"OnlineId", "HostVisy"}}), reply, err));
-    CHECK(str_of(reply, "Addr") == "26.18.40.7" && int_of(reply, "Port", 0) == 9307);
+    CHECK(str_of(reply, "Addr") == "26.0.0.7" && int_of(reply, "Port", 0) == 9307);
     CHECK(rg.ok_call("join_room", obj({{"RoomId", int_of(made, "RoomId", 0)}}), reply, err));
     m = reply.find("Members");
-    CHECK(m && !m->array.empty() && str_of(m->array[0], "Addr") == "26.18.40.7" &&
-          str_of(m->array[0], "MappedAddr") == "26.18.40.7" && int_of(m->array[0], "MappedPort", 0) == 9307);
+    CHECK(m && !m->array.empty() && str_of(m->array[0], "Addr") == "26.0.0.7" &&
+          str_of(m->array[0], "MappedAddr") == "26.0.0.7" && int_of(m->array[0], "MappedPort", 0) == 9307);
     // A symmetric-NAT host: its STUN-mapped port only fits the STUN server; the port the link
     // reached (forwarded / UPnP) is the one that answers.
     call(svc, "HostVisy", "signaling_update",
-         obj({{"OnlineId", "HostVisy"}, {"MappedAddr", "89.27.12.144"}, {"MappedPort", 51234}}));
-    rg.set_host_endpoint(bbnet::party::ip_parse("89.27.12.144"), 9307, false);
+         obj({{"OnlineId", "HostVisy"}, {"MappedAddr", "203.0.113.7"}, {"MappedPort", 51234}}));
+    rg.set_host_endpoint(bbnet::party::ip_parse("203.0.113.7"), 9307, false);
     CHECK(rg.ok_call("signaling_resolve", obj({{"OnlineId", "HostVisy"}}), reply, err));
-    CHECK(str_of(reply, "Addr") == "89.27.12.144" && int_of(reply, "Port", 0) == 9307);
+    CHECK(str_of(reply, "Addr") == "203.0.113.7" && int_of(reply, "Port", 0) == 9307);
     std::printf("remote guest over a LAN / VPN link: host records use the link's address\n");
 }
 
@@ -1384,6 +1522,7 @@ int main() {
     set_env("BB_PARTY_PORT", port_text);
     set_env("BB_PARTY_NAME", "HostHunter");
     set_env("BB_PARTY_LOCAL_IP", "127.0.0.1");
+    set_env("BB_PARTY_LOGIN_WAIT", "1");  // a guest request without a link waits 1 s here, not 30
     setvbuf(stdout, nullptr, _IONBF, 0);
 
     // A fake game image: the signaling gate and FrpgNetMan (area, level, position, N for ss.info).
@@ -1404,7 +1543,10 @@ int main() {
         test_service_four();  // BB_PARTY_MAX=4 run; the other cases assume the default 3
     } else {
     test_service();
+    test_cooperators_dropped();
+    test_held_heartbeat();
     test_remote_guest();
+    test_remote_guest_wait();
     test_remote_guest_relay_member();
     test_remote_guest_lan();
     test_matching2_host();

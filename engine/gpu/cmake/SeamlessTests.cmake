@@ -96,6 +96,12 @@ target_include_directories(party-log-test PRIVATE shim)
 
 set_target_properties(party-log-test PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF)
 
+# A side file whose replacement fails is left as it was (src/replace_file.h, party_async_io.cpp's Replace).
+add_executable(replace-file-test EXCLUDE_FROM_ALL ../tests/test_replace_file.cpp shim/party/party_async_io.cpp)
+target_compile_options(replace-file-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(replace-file-test PRIVATE shim)
+set_target_properties(replace-file-test PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF)
+
 add_executable(party-env-test EXCLUDE_FROM_ALL ../tests/test_party_env.cpp)
 
 target_compile_options(party-env-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
@@ -436,6 +442,26 @@ target_include_directories(party-security-test PRIVATE shim shim/net ..)
 target_link_libraries(party-security-test PRIVATE ws2_32 iphlpapi ole32 oleaut32)
 target_compile_options(party-security-test PRIVATE -UNDEBUG -Wall -Wextra)
 set_target_properties(party-security-test PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF)
+# Long fuzz runs (not in ctest, not in seamless-tests; scripts/fuzz_party.py and docs/party/fuzzing.md):
+# ninja -C out/gpu party-fuzz party-fuzz-ubsan. Same sources as party-security-test without the quick run.
+foreach(_fuzz_target party-fuzz party-fuzz-ubsan)
+    add_executable(${_fuzz_target} EXCLUDE_FROM_ALL ${PARTY_FUZZ_SOURCES})
+    target_compile_definitions(${_fuzz_target} PRIVATE
+        BB_PARTY_TRAVEL_NO_GAME BB_PARTY_STORY_NO_GAME BB_PARTY_ITEMS_NO_GAME
+        BB_PARTY_PHANTOM_NO_GAME BB_PARTY_PROGRESS_NO_GAME BB_PARTY_GUESTSVC_NO_GAME
+        BB_PARTY_WORLDACT_NO_GAME BB_PARTY_NPCTALK_NO_GAME BB_PARTY_PING_NO_GAME
+        BB_PARTY_CHALICE_NO_GAME BB_PARTY_DROPROLL_NO_GAME BB_PARTY_GESTURES_NO_GAME
+        PARTY_FUZZ_REGRESSIONS="${CMAKE_CURRENT_SOURCE_DIR}/../tests/fuzz/regressions")
+    target_include_directories(${_fuzz_target} PRIVATE shim shim/net ..)
+    target_link_libraries(${_fuzz_target} PRIVATE ws2_32 iphlpapi ole32 oleaut32 synchronization)
+    target_compile_options(${_fuzz_target} PRIVATE -UNDEBUG -Wall -Wextra)
+    target_link_options(${_fuzz_target} PRIVATE -static-libstdc++)
+    set_target_properties(${_fuzz_target} PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF)
+endforeach()
+target_compile_options(party-fuzz-ubsan PRIVATE -fsanitize=undefined -fsanitize-undefined-trap-on-error
+    -D_GLIBCXX_ASSERTIONS -U_LIBCPP_HARDENING_MODE -D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_DEBUG
+    -fno-omit-frame-pointer)
+target_link_options(party-fuzz-ubsan PRIVATE -fsanitize=undefined -fsanitize-undefined-trap-on-error)
 # Party gestures (shim/party/party_gestures.cpp; in bbgpu through SHIM_SOURCES): ids, JSON, the
 # owed store and the decision (BB_PARTY_GESTURES_NO_GAME). ninja -C out/gpu party-gestures-test
 add_executable(party-gestures-test EXCLUDE_FROM_ALL ../tests/test_party_gestures.cpp shim/party/party_gestures.cpp
@@ -530,6 +556,14 @@ target_compile_options(start-host-only-test PRIVATE -UNDEBUG -Wall -Wextra -Werr
 target_include_directories(start-host-only-test PRIVATE ..)
 set_target_properties(start-host-only-test PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF)
 add_test(NAME start-host-only-test COMMAND start-host-only-test)
+
+# Jump on L3: the player script's dash-jump test moved to L3, bytecode and text (start/jump_l3.h, header only).
+# ninja -C out/gpu jump-l3-test
+add_executable(jump-l3-test EXCLUDE_FROM_ALL ../tests/test_jump_l3.cpp)
+target_compile_options(jump-l3-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(jump-l3-test PRIVATE ..)
+set_target_properties(jump-l3-test PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF)
+add_test(NAME jump-l3-test COMMAND jump-l3-test)
 
 # Nightwatch 0.3.0 mod manifests, feature tables and the hit_effects table (start/features.h,
 # shim/party/hit_effects_rules.h). ninja -C out/gpu hit-effects-test
@@ -710,6 +744,12 @@ target_include_directories(party-title-rules-test PRIVATE shim)
 target_compile_options(party-title-rules-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 set_target_properties(party-title-rules-test PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF)
 
+# The party port is never the port the launcher's Join list listens on (shim/net/party_port_rules.h).
+add_executable(party-port-rules-test EXCLUDE_FROM_ALL ../tests/test_party_port_rules.cpp)
+target_include_directories(party-port-rules-test PRIVATE shim shim/net)
+target_compile_options(party-port-rules-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+set_target_properties(party-port-rules-test PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF)
+
 # UPnP port mapping, the text side (shim/party/upnp_rules.h): SSDP, URLs, HTTP, the description, SOAP.
 add_executable(party-upnp-rules-test EXCLUDE_FROM_ALL ../tests/test_upnp_rules.cpp shim/party/upnp_rules.cpp)
 target_include_directories(party-upnp-rules-test PRIVATE shim)
@@ -735,7 +775,7 @@ endforeach()
 # Every member through add_dependencies, not DEPENDS: the check at the end of this file reads that list.
 add_custom_target(seamless-tests)
 add_dependencies(seamless-tests ${party_tests} party-soak party-host-harness auto-hud-test area-check-test gamedata-test)
-add_dependencies(seamless-tests boot-watch-test start-host-only-test hit-effects-test weapon-clip-groups-test sounds-test animated-attachments-test)
+add_dependencies(seamless-tests boot-watch-test start-host-only-test jump-l3-test hit-effects-test weapon-clip-groups-test sounds-test animated-attachments-test)
 
 target_link_libraries(party-soak PRIVATE ws2_32 iphlpapi ole32 oleaut32 crypt32 synchronization winmm)
 target_link_libraries(party-host-harness PRIVATE ws2_32 iphlpapi ole32 oleaut32 crypt32 synchronization winmm)
@@ -763,6 +803,15 @@ target_compile_options(save-policy-test PRIVATE -UNDEBUG)
 add_test(NAME save-policy-test COMMAND save-policy-test)
 add_dependencies(seamless-tests save-policy-test)
 target_link_libraries(save-policy-test PRIVATE winpthread)
+
+# The save's description, icon and save memory when a write fails (src/runtime_savedata.c).
+add_executable(save-metadata-test EXCLUDE_FROM_ALL ../tests/test_save_metadata.c ../src/win32_compat.c ../src/runtime_savecommit.c)
+target_include_directories(save-metadata-test PRIVATE ../src ..)
+target_compile_options(save-metadata-test PRIVATE -UNDEBUG)
+target_compile_definitions(save-metadata-test PRIVATE _WIN32_WINNT=0x0A00)
+target_link_libraries(save-metadata-test PRIVATE winpthread ws2_32)
+add_test(NAME save-metadata-test COMMAND save-metadata-test)
+add_dependencies(seamless-tests save-metadata-test)
 
 add_executable(atomic-save-test EXCLUDE_FROM_ALL ../tests/test_atomic_save.c ../src/win32_compat.c ../src/runtime_savecommit.c)
 target_include_directories(atomic-save-test PRIVATE ../src ..)
@@ -821,6 +870,16 @@ if (WIN32)
     add_dependencies(seamless-tests win32-memory-test)
 endif()
 
+# The menu key the player picks (shim/input/menu_key.*, bbport.ini menu_key): which keys are refused, Insert as
+# the fallback, saved names, and the key events that open and close the menu. Built with the bindings it asks.
+add_executable(menu-key-test EXCLUDE_FROM_ALL ../tests/test_menu_key.cpp shim/input/menu_key.cpp shim/input/bindings.cpp)
+target_include_directories(menu-key-test PRIVATE shim)
+target_link_libraries(menu-key-test PRIVATE PkgConfig::SDL3)
+target_compile_options(menu-key-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+set_target_properties(menu-key-test PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF)
+add_test(NAME menu-key-test COMMAND menu-key-test)
+add_dependencies(seamless-tests menu-key-test)
+
 # Controller input and remapping (src/runtime_pad.c, pad.<input>= in bbport.ini) through SDL's
 # virtual controller: every launcher button and input known, every PS4 button remapped at once.
 # build.sh --test builds the same file; this one runs on Windows too.
@@ -831,6 +890,31 @@ target_compile_options(pad-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 set_target_properties(pad-test PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF)
 add_test(NAME pad-test COMMAND pad-test)
 add_dependencies(seamless-tests pad-test)
+
+# Input handed back when the settings menu or the map closes (gpu/shim/input/overlay_hold.h, header only, from
+# Lantern a4b92fcc6): only the buttons held at the close wait, for 500 ms at most; a mouse release over the overlay
+# counts. The _MUTANTS build runs the suite unmutated, then against broken copies of each rule.
+add_executable(overlay-hold-test EXCLUDE_FROM_ALL ../tests/test_overlay_hold.cpp)
+target_include_directories(overlay-hold-test PRIVATE ..)
+target_compile_options(overlay-hold-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_compile_definitions(overlay-hold-test PRIVATE LANTERN_OVERLAY_HOLD_MUTANTS)
+add_test(NAME overlay-hold-test COMMAND overlay-hold-test)
+add_dependencies(seamless-tests overlay-hold-test)
+# Dodge / Backstep / Sprint on keys and controller buttons of their own, made from Circle
+# (shim/input/pad_actions_rules.h; Lantern 0.9.41 / 0.9.43 host_bindings_dodge).
+add_executable(pad-actions-rules-test EXCLUDE_FROM_ALL ../tests/test_pad_actions_rules.cpp)
+target_include_directories(pad-actions-rules-test PRIVATE shim)
+target_compile_options(pad-actions-rules-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+add_test(NAME pad-actions-rules-test COMMAND pad-actions-rules-test)
+add_dependencies(seamless-tests pad-actions-rules-test)
+
+# Quick item and personal effect keys: one request per press, Square's tap, the game's menu test
+# (shim/input/item_keys_rules.h).
+add_executable(item-keys-rules-test EXCLUDE_FROM_ALL ../tests/test_item_keys_rules.cpp)
+target_include_directories(item-keys-rules-test PRIVATE shim)
+target_compile_options(item-keys-rules-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+add_test(NAME item-keys-rules-test COMMAND item-keys-rules-test)
+add_dependencies(seamless-tests item-keys-rules-test)
 
 # visy builds everything with WIN32_LEAN_AND_MEAN: without it <windows.h> brings in winsock, whose
 # h_addr macro breaks shim/net/party_route.cpp (Router::Client::h_addr, 0.7.1). The test targets
@@ -871,6 +955,29 @@ target_compile_options(view-clamp-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 add_test(NAME view-clamp-test COMMAND view-clamp-test)
 add_dependencies(seamless-tests view-clamp-test)
 
+# How much of the staging rings is made at startup (renderer_vulkan/staging_prewarm.h; Supermedo 4c59e6304).
+add_executable(staging-prewarm-test EXCLUDE_FROM_ALL ../tests/test_staging_prewarm.cpp)
+target_include_directories(staging-prewarm-test PRIVATE ..)
+target_compile_options(staging-prewarm-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+add_test(NAME staging-prewarm-test COMMAND staging-prewarm-test)
+add_dependencies(seamless-tests staging-prewarm-test)
+
+# Which texture uploads go ahead of the frame's commands (renderer_vulkan/front_upload_rule.h,
+# BB_FRONT_UPLOADS; after Supermedo 4c59e6304).
+add_executable(front-upload-rule-test EXCLUDE_FROM_ALL ../tests/test_front_upload_rule.cpp)
+target_include_directories(front-upload-rule-test PRIVATE ..)
+target_compile_options(front-upload-rule-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+add_test(NAME front-upload-rule-test COMMAND front-upload-rule-test)
+add_dependencies(seamless-tests front-upload-rule-test)
+
+# When an arena block may change its backing without emptying the GPU (buffer_cache/bind_pace_rules.h,
+# BB_BIND_PACE).
+add_executable(bind-pace-rules-test EXCLUDE_FROM_ALL ../tests/test_bind_pace_rules.cpp)
+target_include_directories(bind-pace-rules-test PRIVATE ..)
+target_compile_options(bind-pace-rules-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+add_test(NAME bind-pace-rules-test COMMAND bind-pace-rules-test)
+add_dependencies(seamless-tests bind-pace-rules-test)
+
 # Which cards demote idle VRAM copies with room in VRAM (buffer_cache/vram_idle_rule.h; visy 0.8.2).
 add_executable(vram-idle-rule-test EXCLUDE_FROM_ALL ../tests/test_vram_idle_rule.cpp)
 target_include_directories(vram-idle-rule-test PRIVATE ..)
@@ -884,6 +991,13 @@ target_include_directories(gc-evict-rules-test PRIVATE ..)
 target_compile_options(gc-evict-rules-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 add_test(NAME gc-evict-rules-test COMMAND gc-evict-rules-test)
 add_dependencies(seamless-tests gc-evict-rules-test)
+
+# Render targets of a layout the game has left (texture_cache/gc_superseded.h).
+add_executable(gc-superseded-test EXCLUDE_FROM_ALL ../tests/test_gc_superseded.cpp)
+target_include_directories(gc-superseded-test PRIVATE ..)
+target_compile_options(gc-superseded-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+add_test(NAME gc-superseded-test COMMAND gc-superseded-test)
+add_dependencies(seamless-tests gc-superseded-test)
 
 # The WAIT_REG_MEM can-never-pass rule (video_core/amdgpu/wait_reg_mem_logic.h; visy 5d7918142).
 add_executable(wait-reg-mem-test EXCLUDE_FROM_ALL ../tests/test_wait_reg_mem.cpp)
@@ -900,9 +1014,84 @@ set_target_properties(name-filter-test PROPERTIES INTERPROCEDURAL_OPTIMIZATION O
 add_test(NAME name-filter-test COMMAND name-filter-test ${CMAKE_CURRENT_SOURCE_DIR}/../tests/name_filter_vectors.txt)
 add_dependencies(seamless-tests name-filter-test)
 
+# FPS counter lines and box (shim/engine/vram_line.h, clock_line.h, fps_box.h; Lantern 0.9.44 beta 1) and the frame
+# limit options (shim/engine/fps_options.h: custom limit 30..1000, background rate choices).
+add_executable(vram-line-test EXCLUDE_FROM_ALL ../tests/test_vram_line.cpp)
+target_include_directories(vram-line-test PRIVATE ..)
+target_compile_options(vram-line-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+add_test(NAME vram-line-test COMMAND vram-line-test)
+add_dependencies(seamless-tests vram-line-test)
+
+add_executable(clock-line-test EXCLUDE_FROM_ALL ../tests/test_clock_line.cpp)
+target_include_directories(clock-line-test PRIVATE ..)
+target_compile_options(clock-line-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+add_test(NAME clock-line-test COMMAND clock-line-test)
+add_dependencies(seamless-tests clock-line-test)
+
+add_executable(fps-box-test EXCLUDE_FROM_ALL ../tests/test_fps_box.cpp)
+target_include_directories(fps-box-test PRIVATE ..)
+target_compile_options(fps-box-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+add_test(NAME fps-box-test COMMAND fps-box-test)
+add_dependencies(seamless-tests fps-box-test)
+
+add_executable(fps-options-test EXCLUDE_FROM_ALL ../tests/test_fps_options.cpp)
+target_include_directories(fps-options-test PRIVATE ..)
+target_compile_options(fps-options-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+add_test(NAME fps-options-test COMMAND fps-options-test)
+add_dependencies(seamless-tests fps-options-test)
+
+# Smooth menus' blend (shim/bbport_smooth_menus_rules.h) on a made-up Scaleform render context.
+add_executable(smooth-menus-test EXCLUDE_FROM_ALL ../tests/test_smooth_menus.cpp)
+target_include_directories(smooth-menus-test PRIVATE shim)
+target_compile_options(smooth-menus-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+add_test(NAME smooth-menus-test COMMAND smooth-menus-test)
+add_dependencies(seamless-tests smooth-menus-test)
+# Speed classes of remote characters (shim/engine/remote_speed.cpp, included by the test). ninja -C out/gpu remote-speed-test
+add_executable(remote-speed-test EXCLUDE_FROM_ALL ../tests/test_remote_speed.cpp shim/engine/engine_hooks.cpp)
+target_include_directories(remote-speed-test PRIVATE .. shim shim/engine)
+target_compile_options(remote-speed-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+add_test(NAME remote-speed-test COMMAND remote-speed-test)
+add_dependencies(seamless-tests remote-speed-test)
+
 # Live FPS clock rules (shim/engine/live_clock_rules.h; target in CMakeLists.txt).
 add_test(NAME live-clock-test COMMAND live-clock-test)
 add_dependencies(seamless-tests live-clock-test)
+
+# Light zone blends (shim/engine/zone_blend_rules.h; BB_ZONE_BLEND): whole numbers against the game's arithmetic.
+add_executable(zone-blend-test EXCLUDE_FROM_ALL ../tests/test_zone_blend.cpp)
+target_compile_options(zone-blend-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(zone-blend-test PRIVATE shim/engine)
+set_target_properties(zone-blend-test PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF)
+add_test(NAME zone-blend-test COMMAND zone-blend-test)
+add_dependencies(seamless-tests zone-blend-test)
+# HUD bars at any frame rate (shim/engine/hud_bars_rules.h; BB_HUD_BARS).
+add_executable(hud-bars-test EXCLUDE_FROM_ALL ../tests/test_hud_bars.cpp)
+target_compile_options(hud-bars-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(hud-bars-test PRIVATE shim/engine)
+set_target_properties(hud-bars-test PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF)
+add_test(NAME hud-bars-test COMMAND hud-bars-test)
+add_dependencies(seamless-tests hud-bars-test)
+# Effect emitters at the 30 FPS pace (shim/engine/effect_pace_rules.h; BB_SFX_PACE).
+add_executable(effect-pace-test EXCLUDE_FROM_ALL ../tests/test_effect_pace.cpp)
+target_compile_options(effect-pace-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(effect-pace-test PRIVATE shim/engine)
+set_target_properties(effect-pace-test PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF)
+add_test(NAME effect-pace-test COMMAND effect-pace-test)
+add_dependencies(seamless-tests effect-pace-test)
+# Eye adaptation's time a frame (shim/engine/eye_adapt_rules.h, BB_EYE_ADAPT).
+add_executable(eye-adapt-test EXCLUDE_FROM_ALL ../tests/test_eye_adapt.cpp)
+target_compile_options(eye-adapt-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(eye-adapt-test PRIVATE shim/engine)
+add_test(NAME eye-adapt-test COMMAND eye-adapt-test)
+add_dependencies(seamless-tests eye-adapt-test)
+
+# Loading screen pace rules (shim/engine/loading_rules.h; BB_LOADING_FPS, idea from Lantern a4b92fcc6).
+add_executable(loading-rules-test EXCLUDE_FROM_ALL ../tests/test_loading_rules.cpp)
+target_compile_options(loading-rules-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(loading-rules-test PRIVATE shim/engine)
+set_target_properties(loading-rules-test PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF)
+add_test(NAME loading-rules-test COMMAND loading-rules-test)
+add_dependencies(seamless-tests loading-rules-test)
 
 # bbport.ini reading and writing (shim/bbport_settings.cpp; target in CMakeLists.txt): HDR, Native+,
 # frame generation, pad_fresh. It was built here but never registered, so a failure went unseen.
@@ -915,7 +1104,7 @@ add_dependencies(seamless-tests settings-test)
 set(bb_engine_tests pipeline-cache-blob-test image-overlap-test pipeline-archive-test motion-history-test
     occlusion-test pipeline-compile-test ui-composition-test srt-walker-test
     upscaler-support-test engine-hooks-test frame-rate-test menu-assets-test ngplus-script-test option-rows-test
-    engine-menu-memory-test rebirth-cost-test pc-input-test widescreen-test option-lighting-test)
+    engine-menu-memory-test rebirth-cost-test pc-input-test widescreen-test option-lighting-test motion-target-test)
 # They share the GPU, so they run one at a time; motion-shader-test takes ~10 min. scene-resolution,
 # taa-shader and camera-motion open Vulkan device 0 and crash when it is gone (a laptop's dGPU off).
 # The high-quality motion blur against the game's own on a GPU (Lantern test_motion_blur.cpp).
@@ -966,8 +1155,18 @@ if (WIN32)
 endif()
 add_test(NAME lds-barrier-test COMMAND lds-barrier-test)
 add_dependencies(seamless-tests lds-barrier-test)
+# Which stored shader a draw may take (StageSpecialization), and pipeline keys renumbered when a catalog joins a
+# cache. No GPU. ninja -C out/gpu shader-records-test
+add_executable(shader-records-test EXCLUDE_FROM_ALL ../tests/test_shader_records.cpp ../tests/test_gpu_runtime_stubs.cpp)
+target_include_directories(shader-records-test PRIVATE shim shadps4 third_party/gcn/include)
+target_link_libraries(shader-records-test PRIVATE bbgpu)
+if (WIN32)
+    target_link_libraries(shader-records-test PRIVATE winmm ws2_32 psapi onecore)
+endif()
+add_test(NAME shader-records-test COMMAND shader-records-test)
+add_dependencies(seamless-tests shader-records-test)
 
-set(bb_gpu_tests scene-resolution-test taa-shader-test camera-motion-test indirect-clamp-test
+set(bb_gpu_tests scene-resolution-test taa-shader-test particle-mask-shader-test camera-motion-test indirect-clamp-test
     hdr-native-shader-test motion-shader-test motion-blur-shader-test effect-pipelines-test
     directional-shadow-test point-volumetric-test volumetric-tint-test rt-shadow-test gtao-test)
 foreach(target IN LISTS bb_engine_tests bb_gpu_tests)
@@ -1006,6 +1205,30 @@ add_executable(crash-guards-test EXCLUDE_FROM_ALL ../tests/test_crash_guards.cpp
 target_compile_options(crash-guards-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 target_include_directories(crash-guards-test PRIVATE shim)
 set_target_properties(crash-guards-test PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF)
+# The crash guards' code patches, installed into a made-up image and run (shim/bbport_crash_guards.cpp).
+add_executable(crash-guard-sites-test EXCLUDE_FROM_ALL ../tests/test_crash_guard_sites.cpp shim/bbport_crash_guards.cpp)
+target_compile_options(crash-guard-sites-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(crash-guard-sites-test PRIVATE shim)
+set_target_properties(crash-guard-sites-test PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF)
+add_test(NAME crash-guard-sites-test COMMAND crash-guard-sites-test)
+set_tests_properties(crash-guard-sites-test PROPERTIES TIMEOUT 60)
+add_dependencies(seamless-tests crash-guard-sites-test)
+# Navigation face tables keep an outgrown block for some frames (shim/bbport_nav_faces.cpp); with BB_TEST_EBOOT also on
+# the game's own code.
+add_executable(nav-faces-test EXCLUDE_FROM_ALL ../tests/test_nav_faces.cpp shim/bbport_nav_faces.cpp shim/party/coop_hooks.cpp)
+target_compile_options(nav-faces-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(nav-faces-test PRIVATE shim)
+set_target_properties(nav-faces-test PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF)
+add_test(NAME nav-faces-test COMMAND nav-faces-test)
+set_tests_properties(nav-faces-test PROPERTIES TIMEOUT 60)
+add_dependencies(seamless-tests nav-faces-test)
+# The sun's far shadow cascades at a set rate (BB_CSM_RATE; shim/engine/csm_cadence_rules.h, shim/bbport_csm_clear.h).
+add_executable(csm-cadence-test EXCLUDE_FROM_ALL ../tests/test_csm_cadence.cpp shim/engine/engine_hooks.cpp)
+target_compile_options(csm-cadence-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(csm-cadence-test PRIVATE shim shim/engine)
+add_test(NAME csm-cadence-test COMMAND csm-cadence-test)
+add_dependencies(seamless-tests csm-cadence-test)
+
 add_test(NAME crash-guards-test COMMAND crash-guards-test)
 add_dependencies(seamless-tests crash-guards-test)
 
@@ -1100,6 +1323,22 @@ target_link_libraries(damaged-files-test PRIVATE winpthread ws2_32)
 add_test(NAME damaged-files-test COMMAND damaged-files-test)
 add_dependencies(seamless-tests damaged-files-test)
 
+# Converted game files (shim/bbport_zstd_files.cpp): a damaged converted copy gives the original.
+add_executable(zstd-files-test EXCLUDE_FROM_ALL ../tests/test_zstd_files.cpp shim/bbport_zstd_files.cpp)
+target_include_directories(zstd-files-test PRIVATE shim)
+target_compile_options(zstd-files-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+set_target_properties(zstd-files-test PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF)
+add_test(NAME zstd-files-test COMMAND zstd-files-test)
+add_dependencies(seamless-tests zstd-files-test)
+
+# A packed file found damaged while its chunks still come (shim/bbport_damaged_stream.h), on a model of the game's loader.
+add_executable(damaged-stream-test EXCLUDE_FROM_ALL ../tests/test_damaged_stream.cpp)
+target_include_directories(damaged-stream-test PRIVATE shim)
+target_compile_options(damaged-stream-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+set_target_properties(damaged-stream-test PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF)
+add_test(NAME damaged-stream-test COMMAND damaged-stream-test)
+add_dependencies(seamless-tests damaged-stream-test)
+
 # The display refresh watch (gpu/shim/lantern_vblank_watch.h): a burst of irregular wakes must not switch the
 # vblank lock off for the whole session. LANTERN_VBLANK_WATCH_MUTANTS runs the suite against deliberately broken
 # copies of each rule (mutant 8 = the rule before 0.3.3) and fails if one survives.
@@ -1109,6 +1348,15 @@ target_compile_options(vblank-watch-test PRIVATE -UNDEBUG -Wall -Wextra)
 target_compile_definitions(vblank-watch-test PRIVATE LANTERN_VBLANK_WATCH_MUTANTS)
 add_test(NAME vblank-watch-test COMMAND vblank-watch-test)
 add_dependencies(seamless-tests vblank-watch-test)
+# Frame generation's limit and pacing (Lantern a4b92fcc6; gpu/shim/lantern_frame_gen_cap.h, lantern_frame_gen_pacing.h):
+# the uncapped preset's limit as before, the fixed-rate cap never under the Live clock's longest step, the vblank lock
+# kept with FSR 3.1, the real frame's slot after the generated one's vblank, the share of generated frames shown.
+add_executable(frame-gen-pacing-test EXCLUDE_FROM_ALL ../tests/test_frame_gen_pacing.cpp)
+target_include_directories(frame-gen-pacing-test PRIVATE ..)
+target_compile_options(frame-gen-pacing-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+set_target_properties(frame-gen-pacing-test PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF)
+add_test(NAME frame-gen-pacing-test COMMAND frame-gen-pacing-test)
+add_dependencies(seamless-tests frame-gen-pacing-test)
 
 # DLSS presets and upscaler history resets (gpu/shim/dlss_rules.h, header only): auto per quality mode and GPU
 # generation, saved E/F run as auto, load arrivals cut the history. The _MUTANTS build runs the suite unmutated,
@@ -1119,6 +1367,21 @@ target_compile_options(dlss-rules-test PRIVATE -UNDEBUG -Wall -Wextra)
 target_compile_definitions(dlss-rules-test PRIVATE LANTERN_DLSS_RULES_MUTANTS)
 add_test(NAME dlss-rules-test COMMAND dlss-rules-test)
 add_dependencies(seamless-tests dlss-rules-test)
+
+# Lighting retry rule (gpu/shim/lighting_retry_rules.h, header only): a transient failure of point / contact shadows
+# skips the frame and retries; gives up after kLimit in a row. ninja -C out/gpu lighting-retry-rules-test
+add_executable(lighting-retry-rules-test EXCLUDE_FROM_ALL ../tests/test_lighting_retry_rules.cpp)
+target_include_directories(lighting-retry-rules-test PRIVATE ..)
+target_compile_options(lighting-retry-rules-test PRIVATE -UNDEBUG -Wall -Wextra)
+add_test(NAME lighting-retry-rules-test COMMAND lighting-retry-rules-test)
+add_dependencies(seamless-tests lighting-retry-rules-test)
+# HDR output on and off without a restart (gpu/shim/hdr_live_rules.h, header only; after Lantern a4b92fcc6):
+# live through a swapchain recreate, a restart with a frame generation swapchain or Native+ at start.
+add_executable(hdr-live-rules-test EXCLUDE_FROM_ALL ../tests/test_hdr_live_rules.cpp)
+target_include_directories(hdr-live-rules-test PRIVATE ..)
+target_compile_options(hdr-live-rules-test PRIVATE -UNDEBUG -Wall -Wextra)
+add_test(NAME hdr-live-rules-test COMMAND hdr-live-rules-test)
+add_dependencies(seamless-tests hdr-live-rules-test)
 
 # Deeper parallax SPIR-V patch (renderer_vulkan/vk_pom_patch.h, header only): declines every module that is not
 # exactly the one it was written for and leaves it as it was; on a synthetic module with the shapes it patches.
@@ -1137,6 +1400,28 @@ target_compile_definitions(upscaler-skips-test PRIVATE LANTERN_UPSCALER_SKIPS_MU
 add_test(NAME upscaler-skips-test COMMAND upscaler-skips-test)
 add_dependencies(seamless-tests upscaler-skips-test)
 
+# The upscaler's jitter in the matrices of the game's reflection pass (renderer_vulkan/ssr_jitter.h, header only).
+add_executable(ssr-jitter-test EXCLUDE_FROM_ALL ../tests/test_ssr_jitter.cpp)
+target_include_directories(ssr-jitter-test PRIVATE ..)
+target_compile_options(ssr-jitter-test PRIVATE -UNDEBUG -Wall -Wextra)
+add_test(NAME ssr-jitter-test COMMAND ssr-jitter-test)
+add_dependencies(seamless-tests ssr-jitter-test)
+
+# The particle mask's rules (renderer_vulkan/particle_mask.h, header only).
+add_executable(particle-mask-test EXCLUDE_FROM_ALL ../tests/test_particle_mask.cpp)
+target_include_directories(particle-mask-test PRIVATE shadps4)
+target_compile_options(particle-mask-test PRIVATE -UNDEBUG -Wall -Wextra)
+add_test(NAME particle-mask-test COMMAND particle-mask-test)
+add_dependencies(seamless-tests particle-mask-test)
+
+# AMD FSR Frame Generation (renderer_vulkan/vk_fsr_framegen_rules.h, header only; Lantern a4b92fcc6): the queue plan
+# for its queues, the frame ids, the debounce before it starts and the frames it is off for (menus, HDR, no inputs).
+add_executable(fsr-framegen-rules-test EXCLUDE_FROM_ALL ../tests/test_fsr_framegen_rules.cpp)
+target_include_directories(fsr-framegen-rules-test PRIVATE ..)
+target_compile_options(fsr-framegen-rules-test PRIVATE -UNDEBUG -Wall -Wextra)
+add_test(NAME fsr-framegen-rules-test COMMAND fsr-framegen-rules-test)
+add_dependencies(seamless-tests fsr-framegen-rules-test)
+
 # The game's graphics heaps (start/game_heaps.h, header only): GX range, sun shadow atlas room, enlarged heaps; the
 # game's own sun shadow writes the words the start wrote before. GAME_HEAPS_TRIALS runs the suite against wrong lines.
 add_executable(game-heaps-test EXCLUDE_FROM_ALL ../tests/test_game_heaps.cpp)
@@ -1154,6 +1439,15 @@ target_compile_options(fog-scale-test PRIVATE -UNDEBUG -Wall -Wextra)
 target_compile_definitions(fog-scale-test PRIVATE BB_FOG_SCALE_MUTANTS)
 add_test(NAME fog-scale-test COMMAND fog-scale-test)
 add_dependencies(seamless-tests fog-scale-test)
+
+# Saved shader record memo (gpu/shim/engine/saved_meta_memo.h, BB_META_MEMO; Lantern a4b92fcc6): answers only
+# from a whole read-ahead, keeps saves and removals, counts the reads in play. Mutants as above.
+add_executable(saved-meta-memo-test EXCLUDE_FROM_ALL ../tests/test_saved_meta_memo.cpp)
+target_include_directories(saved-meta-memo-test PRIVATE ..)
+target_compile_options(saved-meta-memo-test PRIVATE -UNDEBUG -Wall -Wextra)
+target_compile_definitions(saved-meta-memo-test PRIVATE BB_SAVED_META_MEMO_MUTANTS)
+add_test(NAME saved-meta-memo-test COMMAND saved-meta-memo-test)
+add_dependencies(seamless-tests saved-meta-memo-test)
 
 # Occlusion query batching (renderer_vulkan/occlusion_batch.h, BB_OCCLUSION_BATCH; BBFSS 1451700): merged
 # reads give every block today's sum.
@@ -1197,6 +1491,27 @@ foreach(t rt-lamps-test rt-lamps-mutant-test)
     add_dependencies(seamless-tests ${t})
 endforeach()
 
+# Cached shader permutations taken in at the start (permutation_fill_rules.h, after Supermedo
+# 4c59e6304). ninja -C out/gpu permutation-fill-test
+add_executable(permutation-fill-test EXCLUDE_FROM_ALL ../tests/test_permutation_fill.cpp)
+target_compile_options(permutation-fill-test PRIVATE -UNDEBUG -O1 -Wall -Wextra -Werror)
+target_include_directories(permutation-fill-test PRIVATE ..)
+set_target_properties(permutation-fill-test PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF)
+add_test(NAME permutation-fill-test COMMAND permutation-fill-test)
+add_dependencies(seamless-tests permutation-fill-test)
+# The game's light list reader for ray traced lamps (gpu/shim/engine/light_feed.h, Lantern a4b92fcc6):
+# list range, entry decode, the published window, movers and the nearest lights over the feed's capacity.
+add_executable(light-feed-test EXCLUDE_FROM_ALL ../tests/test_light_feed.cpp)
+add_executable(light-feed-mutant-test EXCLUDE_FROM_ALL ../tests/test_light_feed.cpp)
+target_compile_definitions(light-feed-mutant-test PRIVATE LANTERN_LIGHT_FEED_MUTANTS)
+foreach(t light-feed-test light-feed-mutant-test)
+    target_compile_options(${t} PRIVATE -UNDEBUG -O1 -Wall -Wextra -Werror)
+    target_include_directories(${t} PRIVATE ..)
+    set_target_properties(${t} PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF)
+    add_test(NAME ${t} COMMAND ${t})
+    add_dependencies(seamless-tests ${t})
+endforeach()
+
 # Judder with a steady FPS counter (NW-b9564e8): the frame finish watch (gpu/shim/frame_done_watch.cpp)
 # behind the Pacing line's frames as shown.
 add_executable(gpu-pacing-test EXCLUDE_FROM_ALL ../tests/test_gpu_pacing.cpp shim/frame_done_watch.cpp)
@@ -1222,6 +1537,15 @@ target_compile_options(light-grid-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 set_target_properties(light-grid-test PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF)
 add_test(NAME light-grid-test COMMAND light-grid-test)
 add_dependencies(seamless-tests light-grid-test)
+
+# The shader count for the launcher's splash (start/shader_progress.h, header only): lines, counts, how often.
+# ninja -C out/gpu shader-progress-test
+add_executable(shader-progress-test EXCLUDE_FROM_ALL ../tests/test_shader_progress.cpp)
+target_include_directories(shader-progress-test PRIVATE ..)
+target_compile_options(shader-progress-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+set_target_properties(shader-progress-test PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF)
+add_test(NAME shader-progress-test COMMAND shader-progress-test)
+add_dependencies(seamless-tests shader-progress-test)
 
 # The game's depth buffer word copy as one image copy (shadps4/video_core/texture_cache/depth_copy_rules.h, header
 # only): when both images are laid out alike. ninja -C out/gpu depth-copy-rules-test
@@ -1260,11 +1584,28 @@ if(WIN32)
         -Wno-missing-field-initializers -Wno-unused-const-variable)
     target_compile_definitions(cloud-overlay-test PRIVATE NW_VERSION="0.0" UNICODE _UNICODE)
     target_include_directories(cloud-overlay-test PRIVATE ..)
-    target_link_libraries(cloud-overlay-test PRIVATE z expat bcrypt)
+    target_link_libraries(cloud-overlay-test PRIVATE z expat bcrypt gdi32)
     set_target_properties(cloud-overlay-test PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF)
     add_test(NAME cloud-overlay-test COMMAND cloud-overlay-test)
     add_dependencies(seamless-tests cloud-overlay-test)
 endif()
+
+# The shim's BB_* off-switch rules (shim/bbport_env.h). ninja -C out/gpu bbport-env-test
+add_executable(bbport-env-test EXCLUDE_FROM_ALL ../tests/test_bbport_env.cpp)
+target_compile_options(bbport-env-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(bbport-env-test PRIVATE shim)
+set_target_properties(bbport-env-test PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF)
+add_test(NAME bbport-env-test COMMAND bbport-env-test)
+add_dependencies(seamless-tests bbport-env-test)
+
+# The block pool guard's rules (shim/bbport_pool_guard_rules.h). ninja -C out/gpu pool-guard-test
+add_executable(pool-guard-test EXCLUDE_FROM_ALL ../tests/test_pool_guard.cpp)
+target_compile_options(pool-guard-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(pool-guard-test PRIVATE shim)
+set_target_properties(pool-guard-test PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF)
+add_test(NAME pool-guard-test COMMAND pool-guard-test)
+set_tests_properties(pool-guard-test PROPERTIES TIMEOUT 60)
+add_dependencies(seamless-tests pool-guard-test)
 
 # The world warper's rules (shim/party/world_warper_rules.h).
 add_executable(world-warper-test EXCLUDE_FROM_ALL ../tests/test_world_warper.cpp)
@@ -1273,6 +1614,18 @@ target_include_directories(world-warper-test PRIVATE shim)
 set_target_properties(world-warper-test PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF)
 add_test(NAME world-warper-test COMMAND world-warper-test)
 add_dependencies(seamless-tests world-warper-test)
+
+# The restart cover's rules (restart_cover.h: bb-start's cover, the covered game's hidden window).
+# ninja -C out/gpu restart-cover-test
+add_executable(restart-cover-test EXCLUDE_FROM_ALL ../tests/test_restart_cover.cpp)
+target_compile_options(restart-cover-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(restart-cover-test PRIVATE .)
+set_target_properties(restart-cover-test PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF)
+add_test(NAME restart-cover-test COMMAND restart-cover-test)
+add_dependencies(seamless-tests restart-cover-test)
+
+add_test(NAME replace-file-test COMMAND replace-file-test)
+add_dependencies(seamless-tests replace-file-test)
 
 # Keep this check last. A test that is defined but not in the suite is never run: cloud-overlay-test (built by no
 # suite, ctest "Not Run"), game-menu-pages-test and world-warper-test (sources without a target) went unseen that

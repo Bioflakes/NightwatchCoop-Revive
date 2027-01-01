@@ -9,11 +9,18 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <string>
 #include <thread>
+#include <vector>
 
+#include "bbport_damaged_stream.h"
 #include "bbport_load_policy.h"
 #include "bbport_settings.h"
+#include "bbport_zstd_files.h"
 #include "party/coop_hooks.h"
+#include "party/game_state.h"
+#include "../../src/dcx_check.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -27,6 +34,11 @@
 #include "bbport_zstd_files.h"
 #endif
 #endif
+
+extern "C" int (*runtime_dcx_unpacks)(const std::uint8_t* packed, std::size_t size, std::uint32_t unpacked);
+extern "C" int runtime_file_translate(const char* guest, char* host, std::size_t size);
+// Names a damaged file once (log and screen); 1 = the game may go on without it (runtime_file.c).
+extern "C" int runtime_file_note_damaged(const char* name, const char* what);
 
 namespace BbLoadSpeed {
 namespace {
@@ -198,6 +210,42 @@ u32 OpenUnits(u64 pp, u64 path, bool* has_path) {
 u64 QueueLen(u64 pp, u64 begin_off, u64 item) {
     const u64 b = *reinterpret_cast<const u64*>(pp + begin_off), e = *reinterpret_cast<const u64*>(pp + begin_off + 8);
     return e >= b ? (e - b) / item : 0;
+}
+// One decompress unit: the path key at pp+0x238+i*0xd8 (UTF-16), its reader at pp+0x168+i*0xd8: +0x10 the inflating
+// stream, +0x20 the file's DCS header (big-endian sizes: +4 unpacked, +8 packed), +0x50 the output bytes still to
+// come, +0xa8 the current chunk's bytes, +0xc0 how many of them were read. A unit closes when nothing is left to come: one
+// whose file ends early stays open for ever, its queues empty.
+constexpr u64 kUnitKey = 0x238, kUnitReader = 0x168, kUnitSize = 0xd8;
+constexpr u32 kUnitsPerPp = 3;
+constexpr u64 kLoaderArrayGlobal = 0x56a51e0, kLoaderCountGlobal = 0x56a51f8;
+struct UnitView {
+    u64 path = 0, stream = 0, left = 0, chunk = 0, chunk_read = 0;
+    u32 total = 0, packed = 0;
+};
+struct UnitSeen {
+    u64 path = 0, left = 0, since_ns = 0;
+};
+UnitSeen g_units[kMaxPp][kUnitsPerPp];  // the loading screen watchdog's own thread
+std::atomic<u32> g_damaged_streams{0};
+UnitView ReadUnit(u64 pp, u32 unit) {
+    UnitView v;
+    const u64 r = pp + kUnitReader + u64(unit) * kUnitSize;
+    coop::SafeGet(pp + kUnitKey + u64(unit) * kUnitSize, &v.path);
+    if (!v.path) return v;
+    coop::SafeGet(r + 0x10, &v.stream);
+    coop::SafeGet(r + 0x50, &v.left);
+    coop::SafeGet(r + 0xa8, &v.chunk);
+    coop::SafeGet(r + 0xc0, &v.chunk_read);
+    if (coop::SafeGet(r + 0x24, &v.total)) v.total = __builtin_bswap32(v.total);
+    if (coop::SafeGet(r + 0x28, &v.packed)) v.packed = __builtin_bswap32(v.packed);
+    return v;
+}
+/// A UTF-16 game string as plain text ("?" for anything outside ASCII).
+void GuestText(u64 at, char* out, std::size_t size) {
+    std::size_t n = 0;
+    std::uint16_t c = 0;
+    while (at && n + 1 < size && coop::SafeGet(at + n * 2, &c) && c) out[n++] = c >= 0x20 && c < 0x7f ? char(c) : '?';
+    out[n] = 0;
 }
 void TraceLine(const char* what, u32 pp, u32 units, u64 dq, u64 cq, const char* extra) {
     if (g_trace_lines.fetch_add(1, std::memory_order_relaxed) > 4000) return;   // a hang or panic floods otherwise
@@ -394,7 +442,6 @@ TakeFn g_take = nullptr;
 constexpr u64 kSignalEvent = 0x207e780;
 using SignalFn = void(BB_COOP_SYSV*)(u64 event, u32 value);
 std::atomic<u64> g_handovers{0}, g_refusals{0};
-constexpr u32 kUnitsPerPp = 3;
 
 u32 BusyUnits(u64 pp) {   // open units plus chunks queued (a queued first chunk takes a unit when it runs)
     bool has = false;
@@ -498,6 +545,11 @@ bool ZstdInflate(Z* z, std::int32_t flush, std::int64_t* rc) {
     BbZstdInflate::Stats st;
     const auto t0 = std::chrono::steady_clock::now();
     if (!BbZstdInflate::Route(z, flush, g_zstd_pool, rc, &st)) return false;
+    // Out of memory at a stream's start: nothing was taken yet, so it is asked again for two seconds.
+    for (int i = 0; i < 100 && *rc == Z_MEM_ERROR && z->total_in == 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        BbZstdInflate::Route(z, flush, g_zstd_pool, rc, &st);
+    }
     g_zstd_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count(),
                         std::memory_order_relaxed);
     g_zstd_streams.fetch_add(st.streams, std::memory_order_relaxed);
@@ -539,10 +591,231 @@ BB_COOP_SYSV std::int64_t InitHook(Z* z, std::int32_t window_bits, const char* v
     return rc;
 }
 
+// The way out for a file whose packed data is damaged. A post-processor's loop (0x20DA4D0) unpacks one chunk with the call
+// at +0x20da851: 1 = the stream is complete (unit freed, its state 0xb), 0 = more chunks to come, anything else stops the
+// game. After bad data the game's answer is 0 for ever (the unit stays open, the file stays "loading", and with it every
+// file behind it in its queue) or 1 with half of the file missing. Here instead:
+//   its converted copy was read     the original is unpacked in its place, right here into the same buffer, and the stream is
+//                                   complete (asking the game to read the file again loses the new stream: tried)
+//   it is only picture              result 0x12 (a cancelled stream: the file manager goes on without the file), "complete"
+//   anything else (dcx_check.h)     the unit is held: always "more to come", so the load waits and nothing half read is used
+// None of it before the file's last chunk (bbport_damaged_stream.h says why): until then the chunks are taken and dropped.
+constexpr u64 kUnpackArgs = 0x20da84c, kUnpackCall = 0x20da851, kUnpack = 0x2619910;
+constexpr int kTaskCancelled = 0x12;
+constexpr u64 kReaderKey = kUnitKey - kUnitReader, kReaderChunk = 0xa8, kReaderChunkRead = 0xc0;
+// The chunk (a decompress queue item): its bytes, set on a file's first one, the task's unpack state (task +0x68) and result word
+// (task +0x74). The bytes the loader reads for the file: task +0x138.
+constexpr u64 kItemBytes = 0x10, kItemFirst = 0x18, kItemState = 0x38, kItemResult = 0x40;
+constexpr u64 kStateToResult = 0x74 - 0x68, kStateToAsked = 0x138 - 0x68;
+struct BadData {
+    bool bad = false;
+    std::int64_t rc = 0;
+    u64 at = 0;
+    const char* msg = nullptr;
+};
+thread_local BadData t_bad;   // the first bad inflate step of this unpack call
+thread_local u64 t_item = 0;  // the chunk: +8 the file's path, +0x18 set on a file's first, +0x40 the task's result word
+thread_local u64 t_size = 0;  // the unpacked size of the file whose chunk this thread unpacks right now, else 0
+bool g_skip_damaged = true;
+/// The streams of this thread's units (a thread is one post-processor): where the unpacked file goes, when that is one
+/// buffer (the reader's +0x48 / +0x50 before its first chunk; not when it hands the data on to a sink, +0x40).
+struct StreamState {
+    u64 reader = 0, out = 0, size = 0;
+    bbport::damaged::Stream flow;
+    char original[256] = "";  // Plan::kOriginal: the game file to unpack instead
+};
+thread_local bool t_no_memory = false;  // an inflate step of this unpack call ran out of memory
+thread_local StreamState t_streams[kUnitsPerPp];
+
+BB_COOP_SYSV u64 UnpackItem(u64 item, u64) {
+    t_item = item;
+    return item;
+}
+u64 ReaderKey(u64 reader) {
+    u64 key = 0;
+    coop::SafeGet(reader + kReaderKey, &key);
+    return key;
+}
+StreamState& StreamOfChunk(u64 reader) {
+    StreamState* s = &t_streams[0];
+    for (StreamState& t : t_streams) {
+        if (t.reader == reader) {
+            s = &t;
+            break;
+        }
+        if (t.reader == 0) s = &t;
+    }
+    if (*reinterpret_cast<const u64*>(t_item + kItemFirst) != 0 || s->reader != reader) {
+        const auto at = [](u64 a) { return *reinterpret_cast<const u64*>(a); };
+        *s = StreamState{};
+        s->reader = reader;
+        if (at(reader + 0x40) == 0) s->out = at(reader + 0x48), s->size = at(reader + 0x50);
+        const u64 state = at(t_item + kItemState);
+        const u64 asked = state && at(t_item + kItemResult) == state + kStateToResult ? at(state + kStateToAsked) : 0;
+        s->flow.Begin(asked, u64(DCX_HEADER) + __builtin_bswap32(*reinterpret_cast<const u32*>(reader + 0x28)));
+    }
+    return *s;
+}
+/// The unit's chunk counts as read (the loop checks that before it gives the unit the next one).
+int KeepWaiting(u64 reader) {
+    *reinterpret_cast<u64*>(reader + kReaderChunkRead) = *reinterpret_cast<const u64*>(reader + kReaderChunk);
+    return 0;
+}
+/// Unpacks a whole zlib stream: into `out` (exactly `size` bytes), or only to see whether it does (`out` null).
+bool UnpackAll(const std::uint8_t* packed, std::size_t n, std::uint8_t* out, std::uint64_t size) {
+    zng_stream* s = g_pool_zlib.Acquire();
+    if (!s) return false;
+    std::vector<std::uint8_t> scratch(out ? 0 : 64 * 1024);
+    std::uint64_t made = 0;
+    s->next_in = packed;
+    s->avail_in = std::uint32_t(n);
+    int rc = Z_OK;
+    while (rc == Z_OK && made < size) {
+        const u32 room = out ? u32(std::min<std::uint64_t>(size - made, 1u << 30)) : u32(scratch.size());
+        s->next_out = out ? out + made : scratch.data();
+        s->avail_out = room;
+        rc = zng_inflate(s, Z_NO_FLUSH);
+        made += room - s->avail_out;
+        if (s->avail_out == room && s->avail_in == 0) break;
+    }
+    g_pool_zlib.Release(s);
+    return made >= size;
+}
+/// runtime_file.c, a packed file shorter than its header says: do its bytes unpack to the full size all the same?
+int DcxUnpacks(const std::uint8_t* packed, std::size_t size, std::uint32_t unpacked) {
+    return UnpackAll(packed, size, nullptr, unpacked);
+}
+/// A game file ("/app0/dvdroot_ps4/...") unpacked to `out`, when it is whole and its unpacked size is `size`.
+bool UnpackFile(const std::string& guest, std::uint8_t* out, u64 size) {
+    char host[1024];
+    if (guest.empty() || runtime_file_translate(guest.c_str(), host, sizeof host) != 0) return false;
+    std::ifstream f(host, std::ios::binary | std::ios::ate);
+    if (!f) return false;
+    std::vector<std::uint8_t> file(std::size_t(f.tellg()));
+    f.seekg(0);
+    if (file.size() <= DCX_HEADER || !f.read(reinterpret_cast<char*>(file.data()), std::streamsize(file.size()))) return false;
+    u32 unpacked = 0;
+    std::memcpy(&unpacked, file.data() + 0x1c, 4);
+    if (dcx_length(file.data(), file.size()) != std::int64_t(file.size()) || __builtin_bswap32(unpacked) != size) return false;
+    return UnpackAll(file.data() + DCX_HEADER, file.size() - DCX_HEADER, out, size);
+}
+/// What a damaged file's load does: a picture file is left out, any other waits. Named once (log and screen).
+bbport::damaged::Plan PlanWithout(const char* path, const char* what) {
+    return runtime_file_note_damaged(path, what) ? bbport::damaged::Plan::kLeaveOut : bbport::damaged::Plan::kHold;
+}
+/// The answer to the game's loop for one chunk of a damaged file.
+int AnswerDamaged(StreamState& stream, u64 reader, bbport::damaged::Step step) {
+    using bbport::damaged::Step;
+    if (step == Step::kOriginal) {
+        if (UnpackFile(stream.original, reinterpret_cast<std::uint8_t*>(stream.out), stream.size)) return 1;
+        char path[160];
+        GuestText(ReaderKey(reader), path, sizeof path);
+        step = stream.flow.Damaged(PlanWithout(path, "does not unpack, neither its converted copy nor the original"));
+    }
+    if (step == Step::kLeaveOut) {
+        const u64 result = *reinterpret_cast<const u64*>(t_item + kItemResult);
+        __atomic_store_n(reinterpret_cast<int*>(result), kTaskCancelled, __ATOMIC_SEQ_CST);
+        return 1;
+    }
+    return KeepWaiting(reader);
+}
+using UnpackFn = int(BB_COOP_SYSV*)(u64 reader, int once);
+BB_COOP_SYSV int UnpackHook(u64 reader, int once) {
+    using bbport::damaged::Plan;
+    using bbport::damaged::Step;
+    StreamState& stream = StreamOfChunk(reader);
+    const Step step = stream.flow.Take(*reinterpret_cast<const u64*>(t_item + kItemBytes));
+    if (step != Step::kUnpack) return AnswerDamaged(stream, reader, step);
+    t_bad = {};
+    t_no_memory = false;
+    t_size = __builtin_bswap32(*reinterpret_cast<const u32*>(reader + 0x24));
+    const int r = reinterpret_cast<UnpackFn>(coop::Guest(kUnpack))(reader, once);
+    const u64 full = t_size;
+    t_size = 0;
+    // Not the file's fault, so nobody is told that it is damaged; but half of it is never used: the load waits.
+    if (t_no_memory) return AnswerDamaged(stream, reader, stream.flow.Damaged(Plan::kHold));
+    const bool ran_out = r == 0 && stream.flow.RanOut();
+    u64 result = 0;
+    if ((!t_bad.bad && !ran_out) || !coop::SafeGet(t_item + kItemResult, &result) || !result) return r;
+    char path[160];
+    GuestText(ReaderKey(reader), path, sizeof path);
+    g_damaged_streams.fetch_add(1, std::memory_order_relaxed);
+    if (std::string original; BbZstdFiles::Drop(path, &original) && stream.out && !original.empty() &&
+                              original.size() < sizeof stream.original) {
+        std::memcpy(stream.original, original.c_str(), original.size() + 1);
+        return AnswerDamaged(stream, reader, stream.flow.Damaged(Plan::kOriginal));
+    }
+    char what[128];
+    if (t_bad.bad) {
+        std::snprintf(what, sizeof what, "does not unpack (%s at byte %llu of its packed data, code %lld)",
+                      t_bad.msg ? t_bad.msg : "bad data", static_cast<unsigned long long>(t_bad.at),
+                      static_cast<long long>(t_bad.rc));
+    } else {
+        std::snprintf(what, sizeof what, "does not unpack (its data ends before all of its %llu bytes are out)",
+                      static_cast<unsigned long long>(full));
+    }
+    const Plan plan = PlanWithout(path, what);
+    if (!g_skip_damaged) return r;
+    return AnswerDamaged(stream, reader, stream.flow.Damaged(plan));
+}
+void InstallDamagedWayOut() {
+    const char* e = std::getenv("BB_LOAD_SKIP_DAMAGED");
+    g_skip_damaged = !(e && (!std::strcmp(e, "0") || !std::strcmp(e, "off") || !std::strcmp(e, "false")));
+    if (!g_skip_damaged) std::printf("Load speed: a damaged file is only named, its load waits as in the game (BB_LOAD_SKIP_DAMAGED=0)\n");
+    // Both or none; the item's filter alone changes nothing.
+    if (!coop::CallsTo(kUnpackCall, kUnpack)) return;
+    if (coop::HookValueFilter(kUnpackArgs, {0x31, 0xf6, 0x4c, 0x89, 0xff}, {0x4c, 0x89, 0xf7}, &UnpackItem, kUnpackCall,
+                              "load speed: chunk to unpack")) {
+        coop::HookCallSite(kUnpackCall, kUnpack, reinterpret_cast<const void*>(&UnpackHook), "load speed: unpack a chunk");
+    }
+}
+
+/// An inflate step said the data is bad: UnpackHook, whose call it runs in, decides.
+void NoteDamaged(const Z* z, std::int64_t rc) {
+    if (!t_bad.bad) t_bad = {true, rc, z->total_in, z->msg};
+}
+using bbport::damaged::DamagedCode;
+/// Out of memory is not the file's fault: said once in the log, and the file is not called damaged.
+bool NoMemory(std::int64_t rc) {
+    if (rc != Z_MEM_ERROR) return false;
+    t_no_memory = true;
+    static std::atomic<bool> said{false};
+    if (!said.exchange(true)) {
+        std::printf("Load speed: out of memory while a game file unpacks: this load does not finish (close other programs, or give "
+                    "Windows a larger page file)\n");
+        std::fflush(stdout);
+    }
+    return true;
+}
+
+/// What an inflate step (`step` runs it) says about the file. Damaged data can also unpack to nonsense without an error: then the
+/// file's full size is reached before the stream's end, or the end comes too early.
+template <typename Step>
+void CheckStep(Z* z, std::int64_t rc, Step&& step) {
+    if (NoMemory(rc)) return;
+    if (DamagedCode(rc)) return NoteDamaged(z, rc);
+    if (t_size == 0) return;
+    if (rc == Z_STREAM_END) {
+        if (z->total_out < t_size) NoteDamaged(z, Z_DATA_ERROR);
+        return;
+    }
+    if (z->total_out != t_size || z->avail_in == 0 || z->avail_out != 0) return;
+    const std::int64_t last = step();  // no room left: only the end of the stream can still be read
+    if (NoMemory(last)) return;
+    if (last != Z_STREAM_END && (DamagedCode(last) || z->avail_in > 0)) NoteDamaged(z, Z_DATA_ERROR);
+}
+
 BB_COOP_SYSV std::int64_t InflateHook(Z* z, std::int32_t flush) {
     if (z && z->reserved && z->state) {
 #ifdef BB_HAVE_ZSTD
-        if (std::int64_t zrc; ZstdInflate(z, flush, &zrc)) return zrc;
+        if (std::int64_t zrc; ZstdInflate(z, flush, &zrc)) {
+            CheckStep(z, zrc, [&] {
+                std::int64_t last = 0;
+                ZstdInflate(z, flush, &last);
+                return last;
+            });
+            return zrc;
+        }
 #endif
         const std::uint64_t n = g_fast_calls.fetch_add(1, std::memory_order_relaxed) + 1;
         const std::uint64_t in0 = z->total_in, out0 = z->total_out;
@@ -553,6 +826,7 @@ BB_COOP_SYSV std::int64_t InflateHook(Z* z, std::int32_t flush) {
 #else
         const std::int64_t rc = BbFastInflate::Step(z, StreamOf(z->reserved), flush);
 #endif
+        CheckStep(z, rc, [&] { return std::int64_t(BbFastInflate::Step(z, StreamOf(z->reserved), flush)); });
         g_in_bytes.fetch_add(z->total_in - in0, std::memory_order_relaxed);
         g_out_bytes.fetch_add(z->total_out - out0, std::memory_order_relaxed);
         if (n % 1000 == 0) {
@@ -634,10 +908,48 @@ void InstallInflate() {
     std::printf("Load speed: zlib-ng %s behind the engine's inflate: %s\n", zlibng_version(),
                 ok ? "installed" : "NOT (partly) installed");
     g_inflate_installed = ok;
+    if (ok) InstallDamagedWayOut();
+    runtime_dcx_unpacks = &DcxUnpacks;
 }
 #else
 void InstallInflate() { std::printf("Load speed: this build has no zlib-ng; the engine's inflate is the game's own\n"); }
 #endif
+
+// ---- a file's result (FUN_00f80e60, the call at +0xf80f04 reads the event's code) ------------------------------------
+constexpr u64 kFileResultCall = 0xf80f04, kFileResultGet = 0x20bd060;
+constexpr int kGoOnWithout = -0xfe;
+bbport::loadpolicy::LastResults g_last_results;  // for the stuck loading screen's report
+BB_COOP_SYSV int FileResultHook(u64 event) {
+    using bbport::loadpolicy::FileResult;
+    int code = 0;
+    u64 cap = 0;
+    coop::SafeGet(event + 0x28, &code);
+    const FileResult r = bbport::loadpolicy::ClassifyFileResult(code);
+    coop::SafeGet(event + 0x30, &cap);
+    g_last_results.Note(cap, code);
+    if (r == FileResult::kRead || r == FileResult::kStep) return code;
+    u64 at = 0, limit = 0;
+    char path[160] = "?";
+    if (cap && coop::SafeGet(cap + 0x30, &limit)) {
+        at = cap + 0x18;
+        if (limit < 8 || coop::SafeGet(cap + 0x18, &at)) GuestText(at, path, sizeof path);
+    }
+    if (r == FileResult::kUnknown) {
+        // The game has no answer: the file would stay "loading" for ever (-246: a damaged entry of a collision archive).
+        char what[64];
+        std::snprintf(what, sizeof what, "does not load (result %d)", code);
+        return runtime_file_note_damaged(path, what) ? kGoOnWithout : code;
+    }
+    static std::atomic<u32> logged{0};
+    if (logged.load(std::memory_order_relaxed) < 20) {
+        if (r == FileResult::kWithout && dcx_picture_only(path)) return code;  // everyday (gi, decals)
+        logged.fetch_add(1, std::memory_order_relaxed);
+        std::printf("Load speed: file %s: result %d (%s)\n", path, code,
+                    r == FileResult::kAgain ? "failed, the game asks for it again" : "the game goes on without it");
+        std::fflush(stdout);
+    }
+    return code;
+}
 
 } // namespace
 
@@ -657,9 +969,82 @@ void DescribeWorkers(char* out, unsigned long size) {
     }
 }
 
+int LastFileResult(unsigned long long cap) { return g_last_results.Of(cap); }
+
+void SampleStreams(unsigned long long now_ns) {
+    if (!coop::Image()) return;
+    const u64 base = PpArray(), count = PpCount();
+    if (!base || count == 0 || count > kMaxPp) return;
+    for (u64 i = 0; i < count; ++i) {
+        for (u32 u = 0; u < kUnitsPerPp; ++u) {
+            const UnitView v = ReadUnit(base + i * kPpSize, u);
+            UnitSeen& s = g_units[i][u];
+            if (s.path != v.path || s.left != v.left) s = {v.path, v.left, now_ns};
+        }
+    }
+}
+
+void ReportStreams(const char* prefix, unsigned long long now_ns) {
+    if (!coop::Image()) return;
+    const u64 base = PpArray(), count = PpCount();
+    if (!base || count == 0 || count > kMaxPp) return;
+    char path[160];
+    u64 list = 0;
+    coop::SafeGet(base + 0x28, &list);
+    for (u64 i = 0; i < count; ++i) {
+        for (u32 u = 0; u < kUnitsPerPp; ++u) {
+            const UnitView v = ReadUnit(base + i * kPpSize, u);
+            if (!v.path) continue;
+            const UnitSeen& s = g_units[i][u];
+            GuestText(v.path, path, sizeof path);
+            const bool same = s.path == v.path && s.left == v.left && s.since_ns && now_ns >= s.since_ns;
+            std::printf("%s: open stream PP%llu unit %u: %s: %llu of %u bytes unpacked (%u packed), last chunk %llu bytes with %llu "
+                        "read, unchanged for %.1f s\n",
+                        prefix, static_cast<unsigned long long>(i), u, path,
+                        static_cast<unsigned long long>(v.total >= v.left ? v.total - v.left : 0), v.total, v.packed,
+                        static_cast<unsigned long long>(v.chunk), static_cast<unsigned long long>(v.chunk_read),
+                        same ? double(now_ns - s.since_ns) / 1e9 : 0.0);
+        }
+    }
+    if (list) {
+        // The streams no post-processor owns yet: list nodes, each a vector of chunks (node +0x18), a chunk's path at +8.
+        u64 pending = 0, head = 0, node = 0, item = 0, name = 0;
+        coop::SafeGet(list + 0x18, &pending);
+        path[0] = 0;
+        if (pending && coop::SafeGet(list + 0x10, &head) && head && coop::SafeGet(head, &node) && node && node != head &&
+            coop::SafeGet(node + 0x18, &item) && item && coop::SafeGet(item + 8, &name)) {
+            GuestText(name, path, sizeof path);
+        }
+        std::printf("%s: streams waiting for a post-processor: %llu%s%s\n", prefix, static_cast<unsigned long long>(pending),
+                    path[0] ? ", first " : "", path);
+    }
+    // The file loaders (Core.Res.FileLoader, Core.Res.CacheAccess; FUN_020cfa10): three request queues, the wake event and the
+    // pause gate (mode 1 with delay 0 waits on the gate event).
+    u64 loaders = 0;
+    coop::SafeGet(coop::Guest(kLoaderCountGlobal), &loaders);
+    for (u64 i = 0; i < loaders && i < 4; ++i) {
+        u64 l = 0, read = 0, notify = 0, open = 0;
+        u32 mode = 0, delay = 0, wake = 0, gate = 0;
+        if (!coop::SafeGet(coop::Guest(kLoaderArrayGlobal) + i * 8, &l) || !l) continue;
+        coop::SafeGet(l + 0x48, &read);
+        coop::SafeGet(l + 0x80, &open);
+        coop::SafeGet(l + 0xb8, &notify);
+        coop::SafeGet(l + 0x164, &mode);
+        coop::SafeGet(l + 0x160, &delay);
+        coop::SafeGet(l + 0xe8, &wake);
+        coop::SafeGet(l + 0x108, &gate);
+        std::printf("%s: file loader %llu: new requests %llu read / %llu open / %llu close, wake event %s%s, pause mode %u delay %u us%s\n",
+                    prefix, static_cast<unsigned long long>(i), static_cast<unsigned long long>(read),
+                    static_cast<unsigned long long>(open), static_cast<unsigned long long>(notify), wake & 2 ? "set" : "clear",
+                    wake & 4 ? " (waited on)" : "", mode, delay, gate & 4 ? ", STUCK at the pause gate" : "");
+    }
+    std::printf("%s: damaged streams so far: %u\n", prefix, g_damaged_streams.load(std::memory_order_relaxed));
+}
+
 void Install() {
     if (!coop::Image()) return;
     InstallWorkers();
+    coop::HookCallSite(kFileResultCall, kFileResultGet, reinterpret_cast<const void*>(&FileResultHook), "load speed: file result");
 #if defined(BB_HAVE_ZLIB_NG) && defined(BB_HAVE_ZSTD)
     BbInflateBench::Init();
 #endif

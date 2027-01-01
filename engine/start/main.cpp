@@ -7,6 +7,8 @@
 #include "party.h"
 #include "patches.h"
 #include "prepare.h"
+#include "restart_cover.h"
+#include "shader_progress.h"
 
 #include <windows.h>
 
@@ -49,6 +51,24 @@ std::optional<std::string> SettingValue(const fs::path& config, const std::strin
     return Setting(ReadSettings(config), key);
 }
 
+/// bb-shader-lab with its count passed on to the launcher as it works (shader_progress.h). One that hangs is
+/// ended: the game then starts with the shaders compiled so far, and the others compile in play.
+int RunShaderLab(const fs::path& lab, const std::vector<std::wstring>& arguments, std::string* output) {
+    if (!shaderprogress::Wanted()) return RunProgram(lab, arguments, output);
+    shaderprogress::Lines lines;
+    shaderprogress::Relay relay([](const std::string& line) {
+        std::fwrite(line.data(), 1, line.size(), stdout);
+        std::fflush(stdout);
+    });
+    const unsigned long long quiet_ms = std::strtoull(Env("BB_SHADER_QUIET_MS", std::to_string(shaderprogress::QuietLimitMs)).c_str(), nullptr, 10);
+    const int code = RunProgram(lab, arguments, output, nullptr, [&](std::string_view piece) {
+        lines.Feed(piece, [&](std::string_view line) { relay.Take(line, GetTickCount64()); });
+    }, quiet_ms);
+    if (code == kQuietExit) Log("GPU cache: the shader compiler said nothing for %llu s and was ended", quiet_ms / 1000);
+    relay.End();
+    return code;
+}
+
 bool RecompileGpuCache(const fs::path& cache, const fs::path& recompiler) {
     std::error_code error;
     if (Env("BB_SHADER_STATES", "1") == "0" || !fs::is_regular_file(recompiler, error)) return false;
@@ -58,7 +78,7 @@ bool RecompileGpuCache(const fs::path& cache, const fs::path& recompiler) {
         if (!entry.is_directory(e) || !fs::is_regular_file(entry.path() / "profile.bin", e)) continue;
         std::string output;
         const auto start = std::chrono::steady_clock::now();
-        const int code = RunProgram(recompiler, {L"--recompile-cache", entry.path().native()}, &output);
+        const int code = RunShaderLab(recompiler, {L"--recompile-cache", entry.path().native()}, &output);
         const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
         const auto line = output.rfind("Shader cache:");
         if (code == 0 && line != std::string::npos) {
@@ -155,8 +175,8 @@ void SeedGpuCache(const fs::path& cache, const fs::path& catalogs, const fs::pat
         if (fs::exists(marker, e)) continue;
         std::string output;
         const auto start = std::chrono::steady_clock::now();
-        const int code = RunProgram(recompiler, {L"--seed-cache", catalog.native(), target.native(),
-                                                 game.native(), eboot.native()}, &output);
+        const int code = RunShaderLab(recompiler, {L"--seed-cache", catalog.native(), target.native(),
+                                                   game.native(), eboot.native()}, &output);
         const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
         const auto first = output.find("Shader catalog:");
         const auto last = output.rfind("Shader cache:");
@@ -261,7 +281,9 @@ int RunProbe(const fs::path& probe, const std::vector<std::wstring>& arguments, 
     if (!CreateProcessW(probe.c_str(), line.data(), nullptr, nullptr, TRUE, 0, nullptr, cwd.c_str(), &startup, &process))
         throw Error("cannot start " + Utf8(probe));
     g_probe_started = true;
+    cover::GameStarted(process.dwProcessId);
     WaitForSingleObject(process.hProcess, INFINITE);
+    cover::GameEnded();
     DWORD code = 0;
     GetExitCodeProcess(process.hProcess, &code);
     CloseHandle(process.hProcess);
@@ -333,6 +355,21 @@ int Main(std::vector<std::wstring> arguments) {
         SetEnv("DISABLE_VK_LAYER_VALVE_steam_fossilize_1", "1");
         Log("Vulkan: Steam's shader capture layer off for the game (DISABLE_VK_LAYER_VALVE_steam_fossilize_1=1)");
     }
+    // AMD's switchable graphics layer hides every GPU but the one its profile picks. On laptops with an AMD processor
+    // and an NVIDIA GPU a broken profile left a Vulkan program with no graphics card at all (Supermedo ec6f5b3ca,
+    // their forum #927). The renderer ranks the GPUs itself (discrete first), so the game runs without the layer.
+    // The Vulkan loader turns the layer off whenever the variable exists, whatever its value, so a 0 the user set is
+    // taken out of the game's environment: DISABLE_LAYER_AMD_SWITCHABLE_GRAPHICS_1=0 loads the layer as before. Any
+    // other value the user set is left as it is.
+    if (const auto layer = Env("DISABLE_LAYER_AMD_SWITCHABLE_GRAPHICS_1"); layer && *layer == "0") {
+        UnsetEnv("DISABLE_LAYER_AMD_SWITCHABLE_GRAPHICS_1");
+        Log("Vulkan: AMD's switchable graphics layer left on (DISABLE_LAYER_AMD_SWITCHABLE_GRAPHICS_1=0)");
+    } else if (layer)
+        Log("Vulkan: AMD's switchable graphics layer left as set (DISABLE_LAYER_AMD_SWITCHABLE_GRAPHICS_1=%s)", layer->c_str());
+    else {
+        SetEnv("DISABLE_LAYER_AMD_SWITCHABLE_GRAPHICS_1", "1");
+        Log("Vulkan: AMD's switchable graphics layer off for the game (DISABLE_LAYER_AMD_SWITCHABLE_GRAPHICS_1=1)");
+    }
     if (!Env("BB_CONFIG")) SetEnv("BB_CONFIG", Utf8(data / "bbport.ini"));
     const fs::path config = Path(*Env("BB_CONFIG"));
     const auto settings = ReadSettings(config);
@@ -340,6 +377,9 @@ int Main(std::vector<std::wstring> arguments) {
     // without it (or with "auto") the CPU decides. The environment wins over the file.
     if (const auto legacy = Setting(settings, "legacy_cpu"); legacy && !Env("BB_LEGACY_CPU") && (*legacy == "0" || *legacy == "1"))
         SetEnv("BB_LEGACY_CPU", *legacy);
+    // Jump on L3 (mods.cpp JumpL3Layer): jump_l3=1 in bbport.ini, the environment wins over the file.
+    if (const auto jump = Setting(settings, "jump_l3"); jump && !Env("BB_JUMP_L3") && (*jump == "0" || *jump == "1"))
+        SetEnv("BB_JUMP_L3", *jump);
     try {
         Log(ConfigureOnline(settings, data) ? "Online: configured server profile and automatic game redirect"
                                             : "Online: offline mode");

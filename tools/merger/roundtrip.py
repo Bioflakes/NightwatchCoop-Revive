@@ -1,7 +1,9 @@
 """Round trip of the game's files through the merger's readers and writers: every file of a merged type (BND4 and what
-it holds: PARAM, FMG, TPF, TAE, nested BND4) must write back byte-identical (decompressed), and a merge in which no
-mod changes anything must give the game's bytes. TAE animations are also each replaced by a copy of themselves (the
-merge's way of taking a mod's animation), which must read back equal.
+it holds: PARAM, FMG, TPF, TAE, AI lists, talk scripts, lighting files, nested BND4) must write back byte-identical (decompressed), and
+a merge in which no mod changes anything must give the game's bytes. TAE animations are also each replaced by a copy of
+themselves (the merge's way of taking a mod's animation), which must read back equal. Event files and maps must come out
+of a merge without changes with the same content, behaviour graphs out of a full rewrite; Havok files of other kinds
+(animations, collision, cloth) are never merged and not read here.
 
   python -I -B -X utf8 roundtrip.py <game folder> [--jobs N]
 """
@@ -12,14 +14,23 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from common import MergeError, Report, containers  # noqa: E402
+from merge_ailist import read_goals, read_names, write_goals, write_names  # noqa: E402
 from merge_any import bnd_write, kind_of, merge_bnd  # noqa: E402
+from merge_emevd import merge_emevd, read_events  # noqa: E402
+from merge_esd import merge_esd  # noqa: E402
+from merge_gparam import merge_gparam, read_gparam, write_gparam  # noqa: E402
+from merge_hkx import Packfile, _nodes, _write  # noqa: E402
+from merge_msb import merge_msb  # noqa: E402
 from merge_tae import Layout, anim_table, arg_sizes, copy_anim, read_anims, write_table  # noqa: E402
 from merge_tpf import tpf_read, tpf_write  # noqa: E402
 
 
+GRAPH_CLASSES = (b"hkbBehaviorGraph\0", b"hkbCharacterStringData\0", b"hkbProjectStringData\0")
+
+
 def check_payload(name, data, problems, counts):
     kind = kind_of(name, data)
-    if kind is None:
+    if kind is None or kind == "hkx" and not any(c in data for c in GRAPH_CLASSES):
         return
     counts[kind] = counts.get(kind, 0) + 1
     try:
@@ -50,6 +61,32 @@ def check_payload(name, data, problems, counts):
                 problems.append("%s: TPF does not write back the same" % name)
         elif kind == "tae":
             check_tae(name, data, problems, counts)
+        elif kind == "luainfo":
+            if write_goals(read_goals(data)) != data:
+                problems.append("%s: luainfo does not write back the same" % name)
+        elif kind == "luagnl":
+            if write_names(read_names(data)) != data:
+                problems.append("%s: luagnl does not write back the same" % name)
+        elif kind == "esd":
+            if merge_esd("", data, [], Report(name))[0] != data:
+                problems.append("%s: a merge without changes is not the game's talk script" % name)
+        elif kind == "gparam":
+            if write_gparam(read_gparam(data)) != data:
+                problems.append("%s: lighting file does not write back the same" % name)
+            if merge_gparam("", data, [], Report(name))[0] != data:
+                problems.append("%s: a merge without changes is not the game's lighting file" % name)
+        elif kind == "emevd":
+            if read_events(merge_emevd(data, [], Report(name))[0]) != read_events(data):
+                problems.append("%s: EMEVD does not write back with the same events" % name)
+        elif kind == "msb":
+            if merge_msb(data, [], Report(name))[0] != data:
+                problems.append("%s: a merge without changes is not the game's MSB" % name)
+        elif kind == "hkx":
+            pack = Packfile(data)
+            if pack.serialize() != data:
+                problems.append("%s: HKX does not write back the same" % name)
+            if GRAPH_CLASSES[0] in data:
+                _write(pack, _nodes(Packfile(data), pack))  # reads its result back itself
     except (MergeError, ValueError, struct.error, IndexError, UnicodeDecodeError) as error:
         problems.append("%s: %s: %s" % (name, type(error).__name__, error))
 

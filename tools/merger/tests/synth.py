@@ -6,6 +6,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 from common import containers  # noqa: E402
+from merge_gparam import write_gparam  # noqa: E402
 from merge_tpf import tpf_write  # noqa: E402
 
 
@@ -79,6 +80,43 @@ def tpf(textures):
     return tpf_write({"header": bytes(head), "entries": entries, "wide": True})
 
 
+def bc7(red, green, blue, alpha, salt=0):
+    """One BC7 block (mode 6) of a single colour, values 0-127; another `salt` gives other bytes for the same pixels."""
+    bits, at = 1 << 6, 7
+    for value in (red, green, blue, alpha):
+        bits |= (value | value << 7) << at
+        at += 14
+    return (bits | salt << 65).to_bytes(16, "little")
+
+
+def icon_sheet(name, blocks, height=512):
+    """A TPF with one BC7 icon sheet 1024 wide. blocks = {(x, y): block}; the rest is see-through."""
+    from merge_icons import tiled
+    data = bytearray(bc7(0, 0, 0, 0) * (1024 * height // 16))
+    for (x, y), block in blocks.items():
+        at = tiled(x, y, 256) * 16
+        data[at:at + 16] = block
+    entry = bytearray(0x24)
+    struct.pack_into("<4B2H", entry, 8, 0x66, 0, 1, 0, 1024, height)
+    head = bytearray(b"TPF\0" + bytes(8) + b"\x04\x03\x01\x00")
+    return tpf_write({"header": bytes(head), "entries": [[name, bytes(entry), bytes(data)]], "wide": True})
+
+
+def gparam(groups, block=b"", lists=None, notes=None):
+    """A lighting file. groups = {name: {param name: (type, {id: value bytes})}}; lists = {number: ids};
+    notes = {(group name, id): text}."""
+    out = []
+    for name, params in groups.items():
+        ids = max((list(values) for _, values in params.values()), key=len)
+        out.append({"names": (name + " Editor", name), "comments": {(i, 0): (notes or {}).get((name, i), "")
+                                                                   for i in ids},
+                    "params": [{"names": (name + " " + param, param), "type": kind,
+                                "values": {(i, 0): value for i, value in values.items()}}
+                               for param, (kind, values) in params.items()]})
+    return write_gparam({"flag": 0, "block": block, "groups": out,
+                         "lists": {(number, 0): tuple(ids) for number, ids in (lists or {}).items()}})
+
+
 def tae(anims):
     """A TAE3 file. anims = {id: [(type, start, end, args bytes)]}: each animation has its events in one group per
     type, laid out piece by piece."""
@@ -136,6 +174,53 @@ def tae(anims):
     struct.pack_into("<2q", out, 0x70, len(rows), rows[0][1] if rows else 0)
     struct.pack_into("<i", out, 0x0c, len(out))
     return bytes(out)
+
+
+def flver(materials, dummies=(), bones=("root",), shift=0.0):
+    """A FLVER2 with one mesh per material. materials = [(shader, [(slot, texture name)], glow strength, [(u, v)])] with
+    UVs in 1/2048 steps; dummies = reference ids; `shift` moves the vertices."""
+    slots = [slot for _, own, _, _ in materials for slot in own]
+    counts = len(dummies), len(materials), len(bones), len(materials), len(materials), len(slots)
+    at = [0x80]
+    for count, size in zip((counts[0], counts[1], counts[2], counts[3], counts[4], 1, counts[5]),
+                           (64, 32, 128, 48, 32, 16, 32)):
+        at.append(at[-1] + count * size)
+    dummy_at, material_at, bone_at, mesh_at, buffer_at, layout_at, texture_at, end = at
+    out = bytearray(end)
+
+    def put(blob):
+        out.extend(bytes(-len(out) % 4))
+        where = len(out)
+        out.extend(blob)
+        return where
+
+    def text(value):
+        return put(value.encode("utf-16-le") + b"\0\0")
+
+    for i, reference in enumerate(dummies):
+        struct.pack_into("<h", out, dummy_at + i * 64 + 28, reference)
+    for i, name in enumerate(bones):
+        struct.pack_into("<I", out, bone_at + i * 128 + 12, text(name))
+    for i, (kind, name) in enumerate(slots):
+        struct.pack_into("<2I", out, texture_at + i * 32, text("N:\\x\\tex\\%s.tif" % name if name else ""), text(kind))
+    members = put(struct.pack("<10I", 0, 0, 2, 0, 0, 0, 12, 0x15, 5, 0))
+    struct.pack_into("<4I", out, layout_at, 2, 0, 0, members)
+    vertices, first = bytearray(), 0
+    for i, (shader, own, glow, uvs) in enumerate(materials):
+        params = put(b"GX03" + struct.pack("<2if", 100, 16, glow) + struct.pack("<3i", -1, 0, 12))
+        struct.pack_into("<6I", out, material_at + i * 32, text("m%d" % i), text("N:\\mtd\\" + shader), len(own), first,
+                         0, params)
+        first += len(own)
+        struct.pack_into("<12i", out, mesh_at + i * 48, 0, i, 0, 0, 0, 0, 0, 0, 0, 0, 1, put(struct.pack("<i", i)))
+        data = b"".join(struct.pack("<3f2h", k + shift, 0, 0, u, v) for k, (u, v) in enumerate(uvs))
+        struct.pack_into("<8I", out, buffer_at + i * 32, 0, 0, 16, len(uvs), 0, 0, len(data), len(vertices))
+        vertices += data
+    start = put(b"")
+    out[0:8] = b"FLVER\0L\0"
+    struct.pack_into("<9I", out, 8, 0x20014, start, len(vertices), *counts[:5], 0)
+    out[0x48:0x4a] = b"\x10\x01"
+    struct.pack_into("<3I", out, 0x50, 0, 1, counts[5])
+    return bytes(out + vertices)
 
 
 def write(path, data):

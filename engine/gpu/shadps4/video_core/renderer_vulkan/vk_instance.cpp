@@ -18,12 +18,15 @@
 #include "common/types.h"
 #include "imgui/renderer/imgui_core.h"
 #include "sdl_window.h"
+#include "video_core/buffer_cache/buffer.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "bbport_toggles.h"
 #include "video_core/renderer_vulkan/vk_breadcrumbs.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_streamline.h"
 #include "video_core/renderer_vulkan/vk_fsr4vk.h"
+#include "video_core/renderer_vulkan/vk_fsr_framegen.h"
+#include "video_core/renderer_vulkan/vk_fsr_framegen_rules.h"
 #include "video_core/renderer_vulkan/vk_fsr_sdk.h"
 #include "video_core/renderer_vulkan/vk_occlusion.h"
 #include "video_core/renderer_vulkan/vk_optiscaler.h"
@@ -591,16 +594,16 @@ bool Instance::CreateDevice() {
         return false;
     }
 
-    static constexpr std::array queue_priorities = {1.0f};
+    static constexpr std::array queue_priorities = {1.0f, 1.0f};
     const vk::DeviceQueueCreateInfo queue_info = {
         .queueFamilyIndex = queue_family_index,
-        .queueCount = static_cast<u32>(queue_priorities.size()),
+        .queueCount = 1,
         .pQueuePriorities = queue_priorities.data(),
     };
     // bbport: a queue of a compute and transfer family without graphics, for reading back GPU
     // data the GPU finished writing long ago without waiting behind the queued frame
     // (BufferCache::DownloadMemory). BB_READBACK_QUEUE=0 turns it off.
-    std::array<vk::DeviceQueueCreateInfo, 2> queue_infos{queue_info};
+    std::array<vk::DeviceQueueCreateInfo, 3> queue_infos{queue_info};
     u32 queue_info_count = 1;
     if (const char* env = std::getenv("BB_READBACK_QUEUE"); !env || env[0] != '0') {
         for (std::size_t i = 0; i < family_properties.size(); i++) {
@@ -616,6 +619,91 @@ bool Instance::CreateDevice() {
                 queue_info_count = 2;
                 break;
             }
+        }
+    }
+
+    // bbport BB_BIND_PACE (buffer_cache/bind_pace_rules.h): a queue for sparse binds: a second one of the
+    // readback family, else one of another family without graphics that takes them.
+    u32 bind_family = NoFamily, bind_index = 0;
+    if (VideoCore::BindPaceMs() != 0) {
+        const auto takes_binds = [&](u32 family) {
+            return bool(family_properties[family].queueFlags & vk::QueueFlagBits::eSparseBinding);
+        };
+        if (readback_family_index != NoFamily && takes_binds(readback_family_index) &&
+            family_properties[readback_family_index].queueCount > 1) {
+            bind_family = readback_family_index;
+            bind_index = 1;
+            queue_infos[1].queueCount = 2;
+        } else {
+            for (u32 i = 0; i < family_properties.size() && bind_family == NoFamily; ++i) {
+                if (i != queue_family_index && i != readback_family_index && takes_binds(i) &&
+                    !(family_properties[i].queueFlags & vk::QueueFlagBits::eGraphics) &&
+                    family_properties[i].queueCount > 0) {
+                    bind_family = i;
+                    queue_infos[queue_info_count++] = vk::DeviceQueueCreateInfo{
+                        .queueFamilyIndex = i,
+                        .queueCount = 1,
+                        .pQueuePriorities = queue_priorities.data(),
+                    };
+                }
+            }
+        }
+    }
+
+    // bbport (Lantern a4b92fcc6): AMD FSR Frame Generation (frame_gen = 3) wants a present queue
+    // and an image acquire queue of its own (and async compute where the GPU has one).
+    static const std::array<float, 32> fsr_fg_priorities = [] {
+        std::array<float, 32> priorities{};
+        priorities.fill(1.0f);
+        return priorities;
+    }();
+    std::vector<vk::DeviceQueueCreateInfo> fsr_fg_infos;
+    FsrFgRules::QueuePlan fsr_fg_plan;
+    FsrFrameGen::ChooseAtStart(properties.vendorID, std::string_view{properties.deviceName.data()});
+    if (FsrFrameGen::SelectedAtStart()) {
+        const char* why = nullptr;
+        if (!FsrFrameGen::FilesPresent()) {
+            why = "amd_fidelityfx_framegeneration_vk.dll or the FSR SDK loader is missing from fsr_sdk";
+        } else if (!OptiScaler::Detect().frame_generation.empty()) {
+            why = "OptiScaler's own frame generation is on";
+        } else {
+            std::vector<FsrFgRules::Family> families;
+            for (u32 i = 0; i < family_properties.size(); ++i) {
+                families.push_back({u32(family_properties[i].queueFlags),
+                                    std::min<u32>(family_properties[i].queueCount, u32(fsr_fg_priorities.size())),
+                                    QueueFamilyCanPresent(*instance, physical_device, i)});
+            }
+            fsr_fg_plan = FsrFgRules::PlanQueues(families, queue_family_index, readback_family_index, true);
+            if (fsr_fg_plan.Extra()) {
+                const auto add = [&](u32 family) {
+                    if (family < fsr_fg_plan.counts.size() && fsr_fg_plan.counts[family]) {
+                        fsr_fg_infos.push_back({.queueFamilyIndex = family,
+                                                .queueCount = fsr_fg_plan.counts[family],
+                                                .pQueuePriorities = fsr_fg_priorities.data()});
+                        fsr_fg_plan.counts[family] = 0;
+                    }
+                };
+                const auto counts = fsr_fg_plan.counts;
+                add(queue_family_index);
+                add(readback_family_index);
+                for (u32 i = 0; i < counts.size(); ++i) {
+                    add(i);
+                }
+                fsr_fg_plan.counts = counts;
+                std::printf("AMD FSR Frame Generation: queues present %u.%u, image acquire %u.%u, "
+                            "async compute %s (the game's is %u.0)\n",
+                            fsr_fg_plan.present.family, fsr_fg_plan.present.index,
+                            fsr_fg_plan.acquire.family, fsr_fg_plan.acquire.index,
+                            fsr_fg_plan.async.Valid()
+                                ? fmt::format("{}.{}", fsr_fg_plan.async.family, fsr_fg_plan.async.index).c_str()
+                                : "none",
+                            queue_family_index);
+            } else {
+                why = fsr_fg_plan.problem;
+            }
+        }
+        if (why) {
+            FsrFrameGen::Fallback(why);
         }
     }
 
@@ -693,8 +781,8 @@ bool Instance::CreateDevice() {
     const bool fsr_shared = fsr4vk || fsr_sdk;
     vk::StructureChain device_chain = {
         vk::DeviceCreateInfo{
-            .queueCreateInfoCount = queue_info_count,
-            .pQueueCreateInfos = queue_infos.data(),
+            .queueCreateInfoCount = fsr_fg_infos.empty() ? queue_info_count : u32(fsr_fg_infos.size()),
+            .pQueueCreateInfos = fsr_fg_infos.empty() ? queue_infos.data() : fsr_fg_infos.data(),
             .enabledExtensionCount = static_cast<u32>(enabled_extensions.size()),
             .ppEnabledExtensionNames = enabled_extensions.data(),
         },
@@ -974,6 +1062,24 @@ bool Instance::CreateDevice() {
         }
         return created;
     });
+    if (device_result != vk::Result::eSuccess && !fsr_fg_infos.empty()) {
+        std::printf("AMD FSR Frame Generation: the device with its queues failed (%s); made again without\n",
+                    vk::to_string(device_result).c_str());
+        FsrFrameGen::Fallback("the device could not be made with AMD's queues");
+        fsr_fg_infos.clear();
+        fsr_fg_plan = {};
+        device_chain.get<vk::DeviceCreateInfo>().queueCreateInfoCount = queue_info_count;
+        device_chain.get<vk::DeviceCreateInfo>().pQueueCreateInfos = queue_infos.data();
+        auto retried = OptiScaler::OnCleanThread([&] {
+            auto created = physical_device.createDeviceUnique(device_chain.get());
+            if (created.result == vk::Result::eSuccess) {
+                VULKAN_HPP_DEFAULT_DISPATCHER.init(*created.value);
+            }
+            return created;
+        });
+        device_result = retried.result;
+        dev = std::move(retried.value);
+    }
     if (device_result != vk::Result::eSuccess) {
         LOG_CRITICAL(Render_Vulkan, "Failed to create device: {}", vk::to_string(device_result));
         return false;
@@ -985,9 +1091,23 @@ bool Instance::CreateDevice() {
 
     graphics_queue = device->getQueue(queue_family_index, 0);
     present_queue = device->getQueue(queue_family_index, 0);
+    if (fsr_fg_plan.Extra()) {
+        fsr_fg_queues.present = device->getQueue(fsr_fg_plan.present.family, fsr_fg_plan.present.index);
+        fsr_fg_queues.present_family = fsr_fg_plan.present.family;
+        fsr_fg_queues.acquire = device->getQueue(fsr_fg_plan.acquire.family, fsr_fg_plan.acquire.index);
+        fsr_fg_queues.acquire_family = fsr_fg_plan.acquire.family;
+        if (fsr_fg_plan.async.Valid()) {
+            fsr_fg_queues.async = device->getQueue(fsr_fg_plan.async.family, fsr_fg_plan.async.index);
+            fsr_fg_queues.async_family = fsr_fg_plan.async.family;
+        }
+    }
     if (readback_family_index != NoFamily) {
         readback_queue = device->getQueue(readback_family_index, 0);
         LOG_INFO(Render_Vulkan, "Readback queue: family {}", readback_family_index);
+    }
+    if (bind_family != NoFamily && !fsr_fg_plan.Extra()) { // not among AMD's own queues
+        bind_queue = device->getQueue(bind_family, bind_index);
+        std::printf("Sparse binds: queue %u of family %u (BB_BIND_PACE)\n", bind_index, bind_family);
     }
 
     if (calibrated_timestamps) {
@@ -1043,6 +1163,37 @@ void VmaDeviceUsage(u64& block_bytes, u64& allocation_bytes) {
             allocation_bytes += budgets[heap].statistics.allocationBytes;
         }
     }
+}
+
+// bbport: the FPS counter's Video memory line (show_fps_vram): the driver's own count per heap when it reports one.
+bool VideoMemoryGlance(u64& vram, u64& cache, u64& shared) {
+    vram = cache = shared = 0;
+    if (!stats_instance) {
+        return false;
+    }
+    const vk::PhysicalDevice physical = stats_instance->GetPhysicalDevice();
+    vk::PhysicalDeviceMemoryBudgetPropertiesEXT driver{};
+    vk::PhysicalDeviceMemoryProperties2 props{};
+    const bool counted = stats_instance->CanReportMemoryUsage();
+    if (counted) {
+        props.pNext = &driver;
+    }
+    physical.getMemoryProperties2(&props);
+    std::array<VmaBudget, VK_MAX_MEMORY_HEAPS> ours{};
+    if (!counted) {
+        vmaGetHeapBudgets(stats_instance->GetAllocator(), ours.data());
+    }
+    const auto& heaps = props.memoryProperties;
+    for (u32 heap = 0; heap < heaps.memoryHeapCount; ++heap) {
+        const u64 used = counted ? driver.heapUsage[heap] : ours[heap].usage;
+        if (heaps.memoryHeaps[heap].flags & vk::MemoryHeapFlagBits::eDeviceLocal) {
+            vram += used;
+        } else {
+            shared += used;
+        }
+    }
+    cache = std::min(BbStats::live_image_bytes.load(std::memory_order_relaxed), vram);
+    return true;
 }
 
 void DriverDeviceUsage(u64& usage, u64& budget) {

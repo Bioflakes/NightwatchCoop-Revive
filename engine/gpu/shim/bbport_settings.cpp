@@ -10,6 +10,7 @@
 #include "dlss_rules.h"
 #include "engine/texture_quality_rules.h"
 #include "input/ini_bindings.h"
+#include "input/menu_key.h"
 
 #include <algorithm>
 #include <array>
@@ -171,10 +172,23 @@ int CheatChoice(const std::string& key, const std::string& value, const int (&ch
     return choices[0];
 }
 
+struct MenuKeyStore {
+    std::mutex mutex;
+    std::string name{BbMenuKey::kDefaultName};
+    std::atomic<std::uint32_t> serial{0};
+};
+
+MenuKeyStore& MenuKeyStored() {
+    static MenuKeyStore store;
+    return store;
+}
+
 void Set(Values& v, const std::string& key, const std::string& value) {
     const float f = float(std::atof(value.c_str()));
     const int i = std::atoi(value.c_str());
-    if (key == "menu_language") {
+    if (key == "menu_key") {
+        SetMenuKeyName(value);
+    } else if (key == "menu_language") {
         if (value == "zh" || value == "zh-CN" || value == "zh_CN") {
             v.menu_language = MenuLanguage::ChineseSimplified;
             return;
@@ -320,6 +334,7 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         }
     } else if (key == "frame_gen") {
         v.frame_gen = value == "dlss"                     ? FrameGenDlss
+                      : value == "fsr"                    ? FrameGenFsr
                       : (value == "fsr3" || value == "1") ? FrameGenFsr3
                                                           : FrameGenOff;
     } else if (key == "frame_gen_cap") {
@@ -359,6 +374,8 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.jitter = i != 0;
     } else if (key == "reactive") {
         v.reactive = i != 0;
+    } else if (key == "particle_mask") {
+        v.particle_mask = std::clamp(i, -1, 1);
     } else if (key == "object_motion") {
         v.object_motion = i != 0;
     } else if (key == "reactive_scale") {
@@ -373,6 +390,8 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.frame_gen_target_fps = std::clamp(i, 0, 1000);
     } else if (key == "live_fps") {
         v.live_fps = i != 0;
+    } else if (key == "smooth_menus") {
+        v.smooth_menus = i != 0;
     } else if (key == "target_fps") {
         v.target_fps = (value == "uncap" || i == 0) ? 0 : std::clamp(i, 30, 239);
     } else if (key == "max_dt_hz") {
@@ -400,6 +419,10 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.show_fps_cpu = i != 0;
     } else if (key == "show_fps_gpu") {
         v.show_fps_gpu = i != 0;
+    } else if (key == "show_fps_vram") {
+        v.show_fps_vram = i != 0;
+    } else if (key == "show_fps_clock") {
+        v.show_fps_clock = i != 0;
     } else if (key == "compile_note") {
         v.show_compile_note = i != 0;
     } else if (key == "fps_position") {
@@ -470,6 +493,8 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.mouse_menu=i!=0;
     } else if (key == "menu_move") {
         v.menu_move=i!=0;
+    } else if (key == "item_keys_use") {
+        v.item_keys_use=i!=0;
     } else if (key == "mouse_invert_x") {
         v.mouse_invert_x=i!=0;
     } else if (key == "mouse_invert_y") {
@@ -887,6 +912,27 @@ Values& Get() {
     return values;
 }
 
+std::string MenuKeyName() {
+    MenuKeyStore& store = MenuKeyStored();
+    const std::scoped_lock lock{store.mutex};
+    return store.name;
+}
+
+void SetMenuKeyName(std::string_view name) {
+    std::string text = BbMenuKey::Stored(name);
+    MenuKeyStore& store = MenuKeyStored();
+    {
+        const std::scoped_lock lock{store.mutex};
+        if (store.name == text) return;
+        store.name = std::move(text);
+    }
+    store.serial.fetch_add(1, std::memory_order_release);
+}
+
+std::uint32_t MenuKeySerial() {
+    return MenuKeyStored().serial.load(std::memory_order_acquire);
+}
+
 const char* MenuText(const char* english, const char* russian) {
     switch (const MenuLanguage language = Get().menu_language) {
     case MenuLanguage::English: return english;
@@ -979,13 +1025,14 @@ void Load() {
     const std::pair<const char*, const char*> env_keys[] = {
         {"BB_PARTY_VPN", "party_vpn"},  {"BB_PARTY_DISCOVERY", "party_discovery"}, {"BB_PARTY_HIDE_BAD_NAMES", "party_hide_bad_names"}, {"BB_PARTY_VPN_LOBBY", "party_vpn_lobby"},
         {"BB_TEXTURE_QUALITY", "texture_quality"},
-        {"BB_LIVE_FPS", "live_fps"}, {"BB_MAX_DT_HZ", "max_dt_hz"}, {"BB_PARTY_INVADERS", "party_invaders"}, {"BB_PARTY_MAX_INVADERS", "party_max_invaders"},
+        {"BB_LIVE_FPS", "live_fps"}, {"BB_SMOOTH_MENUS", "smooth_menus"}, {"BB_MAX_DT_HZ", "max_dt_hz"}, {"BB_PARTY_INVADERS", "party_invaders"}, {"BB_PARTY_MAX_INVADERS", "party_max_invaders"},
         {"BB_AUTO_HUD", "auto_hide_hud"}, {"BB_PARTY_NAME_COLOURS", "party_name_colours"}, {"BB_PARTY_LOOK_SYNC", "party_look_sync"}, {"BB_PARTY_MAP_MARKS", "party_map_marks"},
         {"BB_PARTY_PARALLEL_FOLLOW", "party_parallel_follow"}, {"BB_PARTY_SETTLED_DROP", "party_settled_drop"}, {"BB_PARTY_LOAD_BESIDE", "party_load_beside"},
         {"BB_PARTY_QUICK_REJOIN", "party_quick_rejoin"}, {"BB_PARTY_NW_DIRECT", "party_nw_direct"}, {"BB_PARTY_CHEAT_WATCH", "party_cheat_watch"},
         {"BB_PARTY_OPEN", "party_open"}, {"BB_PARTY_OPEN_ANY_LEVEL", "party_open_any_level"}, {"BB_PARTY_SPLITSCREEN", "party_splitscreen"}, {"BB_PARTY_STAY", "party_stay"}, {"BB_PARTY_MESSAGES", "party_messages"},  // visy 0.7.5 (2179ec17, 51fb67e9)
         {"BB_FSR_SHARPNESS", "sharpness"},        {"BB_JITTER", "jitter"},
         {"BB_REACTIVE", "reactive"},              {"BB_REACTIVE_SCALE", "reactive_scale"},
+        {"BB_PARTICLE_MASK", "particle_mask"},
         {"BB_REACTIVE_THRESHOLD", "reactive_threshold"}, {"BB_REACTIVE_MAX", "reactive_max"},
         {"BB_UPSCALE_PRESET", "preset"},            {"BB_OBJECT_MOTION", "object_motion"},
         {"BB_HDR", "hdr"},                          {"BB_HDR_PAPER_WHITE", "hdr_paper_white"},
@@ -1147,6 +1194,8 @@ std::vector<std::pair<std::string, std::string>> ReadLines(const std::string& pr
 }
 
 void Save() {
+    static std::mutex save_mutex;
+    std::lock_guard lock(save_mutex);
     const auto& v = Get();
     std::vector<std::pair<std::string, std::string>> keys;
     const auto put = [&](const char* key, std::string value) { keys.emplace_back(key, std::move(value)); };
@@ -1231,6 +1280,7 @@ void Save() {
     put("sharpness", fixed(v.sharpness, 2));
     put("jitter", flag(v.jitter));
     put("reactive", flag(v.reactive));
+    put("particle_mask", std::to_string(v.particle_mask.load()));
     put("object_motion", flag(v.object_motion));
     put("reactive_scale", fixed(v.reactive_scale, 2));
     put("reactive_threshold", fixed(v.reactive_threshold, 2));
@@ -1239,6 +1289,7 @@ void Save() {
     put("frame_gen_target_fps", std::to_string(v.frame_gen_target_fps.load()));
     // Live FPS (engine/live_clock.cpp): live_fps read by the start, target_fps live by the clock.
     put("live_fps", flag(v.live_fps));
+    put("smooth_menus", flag(v.smooth_menus));
     put("target_fps", v.target_fps.load() <= 0 ? "uncap" : std::to_string(v.target_fps.load()));
     put("max_dt_hz", std::to_string(v.max_dt_hz.load()));
     put("fsr3_velocity_factor", fixed(v.fsr3_velocity_factor, 3));
@@ -1252,6 +1303,8 @@ void Save() {
     put("show_fps_upscaler", flag(v.show_fps_upscaler));
     put("show_fps_cpu", flag(v.show_fps_cpu));
     put("show_fps_gpu", flag(v.show_fps_gpu));
+    put("show_fps_vram", flag(v.show_fps_vram));
+    put("show_fps_clock", flag(v.show_fps_clock));
     put("compile_note", flag(v.show_compile_note));
     const auto colour = [](unsigned rgb) {
         char text[8];
@@ -1344,7 +1397,8 @@ void Save() {
     put("graphics_hue",fixed(v.graphics_hue,0));
     put("camera_controls", flag(v.camera_controls));
     put("widescreen",flag(v.widescreen));
-    put("pc_controls",flag(v.pc_controls));
+    // Only the launcher edits pc_controls, menu_key and item_keys_use, also while the game runs:
+    // never written here, so its choice for the next start stays in the file.
     put("mouse_camera",flag(v.mouse_camera));
     put("mouse_menu",flag(v.mouse_menu));
     put("menu_move",flag(v.menu_move));
@@ -1391,7 +1445,7 @@ void Save() {
         put("menu_pos", fixed(v.menu_x, 4) + "," + fixed(v.menu_y, 4));
     }
 
-    BbInputConfig::Append(keys);
+    auto bindings = BbInputConfig::Append(keys);
     std::string out;
     bool had_lines = false;
     std::vector<bool> written(keys.size());
@@ -1423,7 +1477,7 @@ void Save() {
         std::fclose(file);
     }
     if (!had_lines) {
-        out = "# bbport settings (in-game menu: Insert / L3+R3)\n";
+        out = "# bbport settings (in-game menu: menu_key (Insert by default) / L3+R3)\n";
     }
     for (size_t k = 0; k < keys.size(); ++k) {
         if (!written[k]) {
@@ -1435,12 +1489,25 @@ void Save() {
     bool ok = file && std::fwrite(out.data(), 1, out.size(), file) == out.size();
     ok = file && std::fclose(file) == 0 && ok;
 #ifdef _WIN32
-    const bool replaced = ok && MoveFileExA(temporary.c_str(), Path(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    // The launcher reads the file every 2 s, and Windows refuses to replace a file that is open: try again.
+    bool replaced = false;
+    for (int attempt = 0; ok && !replaced && attempt < 5; ++attempt) {
+        if (attempt != 0) {
+            Sleep(20);
+        }
+        replaced = MoveFileExA(temporary.c_str(), Path(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+        if (const DWORD error = GetLastError();
+            !replaced && error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION) {
+            break;
+        }
+    }
 #else
     const bool replaced = ok && std::rename(temporary.c_str(), Path()) == 0;
 #endif
     if (!replaced) {
         std::printf("Settings: cannot write %s\n", Path());
+    } else {
+        BbInputConfig::saved_bindings = std::move(bindings);
     }
 }
 

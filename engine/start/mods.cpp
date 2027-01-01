@@ -3,6 +3,7 @@
 #include "elf.h"
 #include "host_only.h"
 #include "features.h"
+#include "jump_l3.h"
 
 #include <windows.h>
 #include <winioctl.h>
@@ -17,9 +18,12 @@
 namespace start {
 namespace {
 
-const std::set<std::wstring> kGameFolders{L"action", L"chr", L"event", L"facegen", L"font", L"map", L"menu",
+const std::set<std::wstring> kGameFolders{L"action", L"adhoc", L"chr", L"event", L"facegen", L"font", L"map", L"menu",
                                           L"movie", L"msg", L"mtd", L"obj", L"other", L"param", L"paramdef",
                                           L"parts", L"remo", L"script", L"sfx", L"shader", L"sound"};
+// The layer bb-start makes for the jump-on-L3 setting (JumpL3Layer): its name in the log. Not a mod: not in party_mods.txt,
+// not counted as a gameplay file.
+const std::wstring kJumpL3Name = L"Jump on L3 (setting)";
 const wchar_t* const kSerials[] = {L"CUSA00207", L"CUSA00208", L"CUSA00299", L"CUSA00900", L"CUSA01363",
                                    L"CUSA03014", L"CUSA03023", L"CUSA03173", L"CUSA03179"};
 
@@ -520,9 +524,10 @@ fs::path BuildOverlay(fs::path game, const fs::path& out_base, const std::vector
         std::size_t count = 0;
         for (const auto& [relative, source] : ModFiles(root, true)) {
             const std::wstring key = Fold(relative.generic_wstring());
-            gameplay += ChangesGameplay(key);
+            if (name != kJumpL3Name) gameplay += ChangesGameplay(key);
             models += ChangesModels(key);
-            if (const auto it = owners.find(key); it != owners.end() && mod_names.count(it->second) && it->second != name)
+            if (const auto it = owners.find(key);
+                it != owners.end() && mod_names.count(it->second) && it->second != name && name != kJumpL3Name)
                 overrides[{name, it->second}].push_back(relative.generic_wstring());
             owners[key] = name;
             replacements.emplace_back(relative, source);
@@ -944,6 +949,60 @@ void WriteAnimatedAttachmentsFile(const fs::path& out, const std::vector<std::pa
     Log("Mods: %s: %zu rows from %zu mods", feature.c_str(), merged.rows.size(), merged.names.size());
 }
 
+// Jump on L3 (jump_l3=1 in bbport.ini, which main.cpp hands over as BB_JUMP_L3=1; start/jump_l3.h): the player script that would load (the last mod's, else the update's,
+// else the game's), changed, as one more layer after the mods in out/jump-l3. Added after party_mods.txt is written: the
+// party check hashes the same files as with the setting off, so players with and without it play together (the change
+// only decides how this player's own input starts a jump; the other players see the jump through the game's own sync,
+// LIVE headless co-op 16 Dec 2026, bb-modding mods\jump-l3\HISTORY.md).
+// Not changeable (an unknown script): one log line, no layer, the game's own jump.
+std::optional<fs::path> JumpL3Layer(const fs::path& game, const std::optional<fs::path>& update, const fs::path& out,
+                                    const std::vector<std::pair<std::wstring, fs::path>>& layers) {
+    const fs::path folder = out / L"jump-l3";
+    const fs::path target = folder / Wide(jumpl3::kScript);
+    const std::wstring key = Fold(Wide(jumpl3::kScript));
+    fs::path source;
+    std::wstring from;
+    for (const auto& [name, root] : layers)
+        for (const auto& [relative, file] : ModFiles(root))
+            if (Fold(relative.generic_wstring()) == key) source = file, from = name;
+    for (const std::optional<fs::path>& dir : {update, std::optional<fs::path>(game)}) {
+        if (!source.empty() || !dir) continue;
+        fs::path file = *dir;
+        for (const wchar_t* part : {L"dvdroot_ps4", L"action", L"script", L"c0000.hks"}) file = Child(file, part);
+        if (IsFile(file)) source = file, from = dir->filename().native();
+    }
+    std::string why = "no player script (action/script/c0000.hks) in the game folder";
+    std::optional<std::string> changed;
+    if (!source.empty()) {
+        const Bytes bytes = ReadFile(source);
+        const std::string_view in(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        if (jumpl3::IsBytecode(in) && Sha256Hex(bytes) != jumpl3::kVanillaSha256) {
+            changed = jumpl3::PatchByShape(in, &why);  // a mod's compiled script: the test found by its shape
+        } else if ((changed = jumpl3::Patch(in, &why)) && jumpl3::IsBytecode(*changed) &&
+                   Sha256Hex(changed->data(), changed->size()) != jumpl3::kPatchedSha256) {
+            changed.reset();
+            why = "the changed player script is not the expected file";
+        }
+    }
+    if (!changed) {
+        if (Exists(folder)) RemoveOverlay(folder);
+        Log("Mods: jump on L3: %s (%s): not used, the game's own jump", why.c_str(), Utf8(from).c_str());
+        return std::nullopt;
+    }
+    // Rewritten only when it changes, so a start with the same script keeps the same file (and its time).
+    const bool same = IsFile(target) && [&] {
+        const Bytes old = ReadFile(target);
+        return old.size() == changed->size() && std::equal(old.begin(), old.end(), changed->begin(),
+                                                           [](std::uint8_t a, char b) { return a == std::uint8_t(b); });
+    }();
+    if (!same) {
+        fs::create_directories(target.parent_path());
+        WriteText(target, *changed);
+    }
+    Log("Mods: jump on L3: the dash jump is on L3, the roll button rolls (player script from %s)", Utf8(from).c_str());
+    return folder;
+}
+
 } // namespace
 
 void RemoveOverlay(const fs::path& path) {
@@ -984,8 +1043,15 @@ fs::path BuildModsOverlay(const fs::path& game, const fs::path& out, const fs::p
     for (const std::string& f : nwfeatures::Known()) known += (known.empty() ? "" : ", ") + f;
     Log("Mods: Nightwatch %s, features: %s", NW_VERSION, known.c_str());
     fs::create_directories(out);
-    WritePartyModsFile(out, layers, WriteWeaponClipGroupsFile(out, layers, manifests));
     const std::optional<fs::path> update = UpdateFolder(fs::canonical(game));
+    WritePartyModsFile(out, layers, WriteWeaponClipGroupsFile(out, layers, manifests));
+    // After the party mods file: the jump-on-L3 layer is a per-player setting, not a mod (JumpL3Layer).
+    if (Env("BB_JUMP_L3", "0") == "1") {
+        if (const auto layer = JumpL3Layer(fs::canonical(game), update, out, layers))
+            layers.emplace_back(kJumpL3Name, *layer);
+    } else if (Exists(out / L"jump-l3")) {
+        RemoveOverlay(out / L"jump-l3");
+    }
     // The party version check hashes the dump's own gameparam: with a separate update folder that is the update's
     // file (the base folder's is the pre-update one the game never loads).
     if (update) SetEnv("BB_GAME_UPDATE_DIR", Utf8(fs::canonical(*update)));

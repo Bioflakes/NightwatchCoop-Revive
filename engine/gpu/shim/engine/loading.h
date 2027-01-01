@@ -3,6 +3,7 @@
 #include <cstdint>
 
 namespace BbEngine::Loading {
+/// After LiveClock::Install: the loading rate depends on that clock.
 void Install(std::uint8_t* image);
 void Tick(std::uint64_t pacer);
 bool ScreenUp();
@@ -12,7 +13,9 @@ bool ScreenUp();
 /// world: neither on the title screen, the world alone in play.
 bool Requested();
 bool WorldShown();
-/// Fast loading holds this loading screen at 30 FPS (BB_FAST_LOADING=1, no cutscene): the Live FPS
-/// clock (live_clock.cpp), which sets the pacer's frame time every frame, keeps that pace too.
+/// Fast loading holds this loading screen at its own rate (BB_FAST_LOADING=1, no cutscene; loading_rules.h Fps): the
+/// Live FPS clock (live_clock.cpp), which sets the pacer's frame time every frame, keeps that pace too.
 bool FastPace();
+/// That rate's frame time in seconds (0: no pace, BB_LOADING_UNPACED=1).
+float Target();
 }

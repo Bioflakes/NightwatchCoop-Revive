@@ -4,13 +4,17 @@
 #include "camera_timing.h"
 #include "change_appearance.h"
 #include "cheats.h"
+#include "csm_cadence.h"
 #include "effect_timing.h"
 #include "play_time.h"
 #include "engine_state.h"
+#include "eye_adapt.h"
 #include "frame_rate.h"
 #include "live_clock.h"
 #include "game_status.h"
+#include "hud_bars.h"
 #include "job_slots.h"
+#include "light_list.h"
 #include "graphics.h"
 #include "loading.h"
 #include "menu_memory.h"
@@ -18,14 +22,18 @@
 #include "option_menu.h"
 #include "ngplus.h"
 #include "rebirth.h"
+#include "remote_speed.h"
 #include "render_guard.h"
 #include "trophy_sync.h"
 #include "widescreen.h"
+#include "zone_blend.h"
 #include "../input/input.h"
+#include "../input/item_keys.h"
 #include "../party/lamp_travel.h"
 #include "../party/party_director.h"
 #include "../party/party_isz_chalice.h"
 #include "../bbport_game_menu.h"
+#include "../bbport_nav_faces.h"
 #include "../seamless_launcher.h"
 #include "../map/map_page.h"
 #include "bbport_settings.h"
@@ -57,7 +65,9 @@ std::int64_t __attribute__((sysv_abi)) OnStep(std::uint64_t, const std::uint64_t
 
 std::int64_t __attribute__((sysv_abi)) OnFrame(std::uint64_t, const std::uint64_t* saved) {
     FrameRate::Tick();
+    BbNavFaces::Tick();
     Loading::Tick(saved[5]);
+    LightList::Tick();  // bbport: the game's light list for ray traced lamps (Lantern a4b92fcc6)
     // Nightwatch: the co-op tick (or, without a party, direct lamp travel's) and the game menu's
     // poll run on the game's main thread here.
     if (coop::PartyRequested()) { SeamlessLauncher::Poll(); coop::CoopTick(); }
@@ -70,6 +80,7 @@ std::int64_t __attribute__((sysv_abi)) OnFrame(std::uint64_t, const std::uint64_
     coop::iszchalice::Tick();  // every player, solo included (bbport.ini isz_chalice_fix)
     Options::Tick();
     BbInput::Tick();
+    ItemKeys::Tick();
     Camera::Tick();
     Widescreen::Tick();
     Cheats::Tick();
@@ -106,7 +117,7 @@ void Install(std::uint8_t* image, std::size_t size) {
         host_log("engine features off: the game's code is not 1.09's (or no memory for the hooks)");
         return;
     }
-    Loading::Install(image);
+    LightList::Install(image);
     StateInitialize(reinterpret_cast<std::uint64_t>(image));
 
     std::error_code error;
@@ -123,6 +134,7 @@ void Install(std::uint8_t* image, std::size_t size) {
     Graphics::InstallLocalShadowSoftness(image, size, local_shadows, spot_shadows);
     const bool directional_shadows = Graphics::InstallDirectionalShadows(image, size);
     const bool sun_shadows = Graphics::InstallDirectionalShadowResolution(image, size);
+    const bool sun_cadence = CsmCadence::Install(image, size); // after the overlap, which checks the same entry
     const bool menus = Options::Install(image, size);
     bool editor = false;
     const bool list = ChangeAppearance::Watch(image);
@@ -142,12 +154,18 @@ void Install(std::uint8_t* image, std::size_t size) {
     const bool guard = RenderGuard::Install(image, size);
     const bool timing = EffectTiming::Install(image, size);
     LiveClock::Install(image, size); // before the native rate, which stands aside while it runs
+    Loading::Install(image);         // its rate depends on that clock
     const bool frame_rate = FrameRate::Install(image, size);
+    EyeAdapt::Install(image, size); // after both: it looks at the frame-time code they leave
     const bool slots = JobSlots::Install(image, size);
     const bool status = GameStatus::Install(image, size);
     CameraTiming::Install(image, size);
+    HudBars::Install(image, size);
+    RemoteSpeed::InstallRate(image, size, FrameRate::StepsByFrame(image, size));
+    RemoteSpeed::Install(image, size);
     PlayTime::Install(image, size);
-    if (!(editor || input || camera || wide || graphics || local_shadows || spot_shadows || sun_shadows || directional_shadows || menus ||
+    ZoneBlend::Install(image, size);
+    if (!(editor || input || camera || wide || graphics || local_shadows || spot_shadows || sun_shadows || directional_shadows || sun_cadence || menus ||
           rebirth || ngplus || cheats || online || guard || timing ||
           frame_rate || slots || status)) {
         for (auto& h : hooks) Discard(h);

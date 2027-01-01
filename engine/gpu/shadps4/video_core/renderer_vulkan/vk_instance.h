@@ -103,8 +103,21 @@ public:
     vk::Queue GetReadbackQueue() const {
         return readback_queue;
     }
+    /// bbport BB_BIND_PACE: a queue for sparse binds alone (null when off or the device has none to spare).
+    /// Used under Scheduler::submit_mutex.
+    vk::Queue GetBindQueue() const {
+        return bind_queue;
+    }
     u32 GetReadbackQueueFamilyIndex() const {
         return readback_family_index;
+    }
+    /// bbport (Lantern a4b92fcc6): the extra queues AMD FSR Frame Generation asked for (vk_fsr_framegen).
+    struct FsrFgQueues {
+        vk::Queue present, acquire, async;
+        u32 present_family = NoFamily, acquire_family = NoFamily, async_family = NoFamily;
+    };
+    const FsrFgQueues& GetFsrFgQueues() const {
+        return fsr_fg_queues;
     }
     /// bbport: memory can be exported as a dma-buf (guest memory, BbGuestMemory).
     bool IsGuestMemoryExportSupported() const {
@@ -671,9 +684,11 @@ private:
     vk::Queue present_queue;
     vk::Queue graphics_queue;
     vk::Queue readback_queue;
+    vk::Queue bind_queue;
     bool guest_memory_export{};
     bool guest_memory_import{};
     u32 readback_family_index = NoFamily;
+    FsrFgQueues fsr_fg_queues{};
     std::vector<vk::PhysicalDevice> physical_devices;
     std::vector<std::string> available_extensions;
     std::unordered_map<vk::Format, vk::FormatProperties3> format_properties;
@@ -729,6 +744,8 @@ private:
 /// bbport memory statistics: device-local VMA memory blocks and the allocations in them (the
 /// difference is free space VMA keeps).
 void VmaDeviceUsage(u64& block_bytes, u64& allocation_bytes);
+/// bbport: device-local bytes (vram), the texture cache part of them (cache) and the other heaps (shared); false before the device exists.
+bool VideoMemoryGlance(u64& vram, u64& cache, u64& shared);
 /// bbport: the driver's VRAM usage of this process and its budget (VK_EXT_memory_budget; 0 and 0
 /// without it): our own counts stay flat while other programs or Windows' paging squeeze the card.
 void DriverDeviceUsage(u64& usage, u64& budget);

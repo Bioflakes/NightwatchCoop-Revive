@@ -1,3 +1,4 @@
+import argparse
 import contextlib
 import io
 import json
@@ -107,7 +108,7 @@ class AnalyzeRun(unittest.TestCase):
     def test_missing_files_and_unfinished(self):
         with tempfile.TemporaryDirectory() as td:
             out = ac.analyze_run(Path(td))
-            self.assertEqual(out, {'finished': False, 'windows': [], 'skips': []})
+            self.assertEqual(out, {'finished': False, 'windows': [], 'skips': [], 'settles': []})
 
     def test_bad_csv_rows_ignored(self):
         with tempfile.TemporaryDirectory() as td:
@@ -193,6 +194,60 @@ class Report(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class Waits(unittest.TestCase):
+    def cool(self, cap, target, temps):
+        now, left = [0.0], list(temps)
+
+        def sleep(seconds):
+            now[0] += seconds
+        return ac.cool_down(cap, target, temp=lambda: left.pop(0) if len(left) > 1 else left[0],
+                            clock=lambda: now[0], sleep=sleep)
+
+    def test_cooldown_ends_at_the_first_runs_temperature(self):
+        self.assertEqual(self.cool(90, 50, [60, 55, 50, 49]), 6)
+        self.assertEqual(self.cool(90, 50, [50, 52, 50, 50]), 6)  # one cool reading is not enough
+
+    def test_cooldown_cap(self):
+        self.assertEqual(self.cool(90, 50, [60]), 90)
+        self.assertEqual(self.cool(90, None, [40]), 90)  # nothing to go by
+        self.assertEqual(self.cool(90, 50, [None]), 90)
+
+    def test_settles_and_a_mixed_session(self):
+        with tempfile.TemporaryDirectory() as folder:
+            session = Path(folder)
+            for name, settled in (('01-new', '[area-check] settled lamp in 4.2 s: quiet (3 compiles, 1.0 MB read, 2 new textures)\n'
+                                             '[area-check] settled woods in 15.0 s: cap: files or textures still streamed in (0 x)\n'),
+                                  ('02-old', '')):
+                run = session / name
+                run.mkdir()
+                write(run / 'variant.json', json.dumps({'name': name[3:], 'env': {}}))
+                write(run / 'game.log', settled + wline('lamp', 0, 1, 90) + '\n[area-check] finished\n')
+            self.assertEqual(ac.analyze_run(session / '01-new')['settles'][0][:2], ['lamp', 4.2])
+            with self.assertRaises(SystemExit) as refused:
+                ac.report(session)
+            self.assertIn('quiet: 01-new; fixed: 02-old', str(refused.exception))
+            self.assertFalse((session / 'report.md').exists())
+            with contextlib.redirect_stdout(io.StringIO()):
+                ac.report(session, mixed_settle=True)
+            text = (session / 'report.md').read_text(encoding='utf-8')
+            self.assertIn('9.6 s median, 15.0 s longest; the whole settle at woods', text)
+            self.assertIn('NOT the same settle on both sides (--mixed-settle): 02-old', text)
+
+    def test_quiet_only_where_asked_and_known(self):
+        a = argparse.Namespace(settle=15.0, window=20.0, passes=1)
+        spec = lambda quiet, supported: ac.area_spec(a, [{'id': 'lamp'}], quiet, supported)
+        self.assertEqual(spec(0, True), 'lamp,settle=15,window=20,passes=1,quiet=0')
+        self.assertEqual(spec(True, True), 'lamp,settle=15,window=20,passes=1,quiet=3')
+        self.assertEqual(spec(True, False), 'lamp,settle=15,window=20,passes=1')  # an older engine refuses the item
+        with tempfile.TemporaryDirectory() as folder:
+            probe = Path(folder) / 'engine' / 'out' / 'bb-probe.exe'
+            probe.parent.mkdir(parents=True)
+            probe.write_bytes(b'x[area-check] %s y settling %.0f s')
+            self.assertFalse(ac.quiet_supported(Path(folder)))
+            probe.write_bytes(b'x[area-check] %s y settled %s in %.1f s')
+            self.assertTrue(ac.quiet_supported(Path(folder)))
 
 
 class Bbhost(unittest.TestCase):

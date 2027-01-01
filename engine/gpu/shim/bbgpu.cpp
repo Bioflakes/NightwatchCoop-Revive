@@ -7,6 +7,7 @@
 #include "bbport_buf_prereg.h"
 #include "bbport_load_trace.h"
 #include "bbport_fast_fades.h"
+#include "bbport_smooth_menus.h"
 #include "bbport_parts_budget.h"
 #include "party/party_chalice.h"
 #include "bbport_stall_probe.h"
@@ -18,6 +19,7 @@
 #include "map/map_page.h"
 #include "bbport_settings.h"
 #include "bbport_latency.h"
+#include "bbport_effect_pace.h"
 #include "bbport_hifps.h"
 #include "bbport_crash_guards.h"
 #include "core/libraries/videoout/video_out.h"
@@ -172,6 +174,8 @@ extern "C" void bbgpu_ll_pacing_gate(void) {
 #include "core/emulator_settings.h"
 #include "core/memory.h"
 #include "core/signals.h"
+#include "bbport_nav_faces.h"
+#include "bbport_pool_guard.h"
 #include "sdl_window.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
 #include "video_core/renderer_vulkan/vk_streamline_loader.h"
@@ -484,6 +488,7 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
         if (presenter) {
             presenter->ReportState();
         }
+        BbPoolGuard::ReportState();
     });
     g_sdk_version = config->sdk_version;
 #ifdef _WIN32
@@ -648,7 +653,10 @@ extern "C" void bbgpu_patch_image(unsigned char* image, uint64_t size) {
     BbCrashGuards::PatchImage(image, size);  // visy 0.8.0: Scaleform HUD lock + text-layout guard, FMOD sound-ring guard
     coop::HooksInit(image, size);
     BbHiFps::Install();  // visy 0.8.0: high-FPS fixes from droogie/bbhost (lights' blink, water wakes, boxes' OK); after the Live clock and HooksInit
+    BbEffectPace::Install();  // effects that count updates, at 30's pace (BB_SFX_PACE) and counted (BB_SFX_COUNT); both off by default
     BbGxQueryGuard::Install();  // every mode: an occlusion query without a handle is skipped (visy CL-9666e3)
+    BbPoolGuard::Install();  // every mode: a release list of the graphics block pool that never ends is set aside (BB_POOL_GUARD=0 off)
+    BbNavFaces::Install();  // every mode: a navigation face table's old block outlives the readers beside its growth (BB_NAV_FACES=0 off)
     BbGameMenu::PatchImage(image, size);
     BbGlyphScreen::Install();  // the community Chalice glyph list as the altar's native item-list screen
     BbNameEntry::Install();    // the Contract screen's name typed in its own row (no text window)
@@ -668,6 +676,7 @@ extern "C" void bbgpu_patch_image(unsigned char* image, uint64_t size) {
     coop::clipgroups::Install();  // 0.3.0 feature weapon_clip_groups (mods' weapon clip groups; BB_WEAPON_CLIP_GROUPS=0: off)
     coop::sounds::Install();  // 0.3.0 feature sounds (mods' WAVs for game sound events; BB_SOUNDS=0: off)
     coop::attachments::Install();  // feature animated_attachments (mods' parts in model slots 15 / 16 while a SpEffect is on; BB_ANIMATED_ATTACHMENTS=0: off)
+    BbSmoothMenus::Install();  // BB Vulkan c1b77effd: menus and banners between their 30 poses a second (smooth_menus, off by default; BB_SMOOTH_MENUS)
     BbFastFades::Install();  // visy 0.8.1: map load fades twice as fast (fast_fades; BB_FAST_FADES=0 off)
     BbPartsBudget::Install();  // visy 0.8.1: more map parts per frame while the loading screen is up (BB_LOAD_PARTS_BUDGET=0 off)
     if (coop::PartyRequested()) {

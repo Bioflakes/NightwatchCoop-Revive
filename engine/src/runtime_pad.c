@@ -8,6 +8,7 @@
 #include <SDL3/SDL.h>
 #include "../gpu/shim/input/input.h"
 #include "pad_hold.h"
+#include "../gpu/shim/input/overlay_hold.h"
 #include <sys/stat.h>
 
 #define ERR_INVALID_ARG ((int32_t)0x80920001)
@@ -187,12 +188,15 @@ enum {
     IN_CROSS, IN_CIRCLE, IN_SQUARE, IN_TRIANGLE, IN_L1, IN_R1, IN_L2, IN_R2, IN_L3, IN_R3,
     IN_OPTIONS, IN_TOUCHPAD, IN_TOUCHPAD_RIGHT, IN_UP, IN_DOWN, IN_LEFT, IN_RIGHT, IN_PING, IN_GATHER,
     IN_MOVE_UP, IN_MOVE_DOWN, IN_MOVE_LEFT, IN_MOVE_RIGHT, IN_LOOK_UP, IN_LOOK_DOWN, IN_LOOK_LEFT,
-    IN_LOOK_RIGHT, IN_MENU_CONFIRM, IN_MENU_BACK, IN_MAP, IN_COUNT
+    IN_LOOK_RIGHT, IN_MENU_CONFIRM, IN_MENU_BACK, IN_MAP, IN_DODGE, IN_BACKSTEP, IN_SPRINT,
+    IN_QUICK_ITEM_1, IN_PERSONAL_EFFECT_6=IN_QUICK_ITEM_1+11, IN_COUNT
 };
 static const char *const input_names[IN_COUNT]={
     "cross","circle","square","triangle","l1","r1","l2","r2","l3","r3","options","touchpad",
     "touchpad_right","up","down","left","right","ping","gather","move_up","move_down","move_left","move_right",
-    "look_up","look_down","look_left","look_right","menu_confirm","menu_back","map",
+    "look_up","look_down","look_left","look_right","menu_confirm","menu_back","map","dodge","backstep","sprint",
+    "quick_item_1","quick_item_2","quick_item_3","quick_item_4","quick_item_5","quick_item_6",
+    "personal_effect_1","personal_effect_2","personal_effect_3","personal_effect_4","personal_effect_5","personal_effect_6",
 };
 static const uint32_t input_buttons[IN_COUNT]={
     BTN_CROSS,BTN_CIRCLE,BTN_SQUARE,BTN_TRIANGLE,BTN_L1,BTN_R1,BTN_L2,BTN_R2,BTN_L3,BTN_R3,
@@ -213,6 +217,14 @@ static const int remap_inputs[]={IN_CROSS,IN_CIRCLE,IN_SQUARE,IN_TRIANGLE,IN_L1,
     IN_OPTIONS,IN_TOUCHPAD,IN_TOUCHPAD_RIGHT,IN_UP,IN_DOWN,IN_LEFT,IN_RIGHT,IN_PING,IN_GATHER};
 #define REMAP_ROWS ((int)(sizeof(remap_inputs)/sizeof(*remap_inputs)))
 static int remap_touched;
+static uint32_t remap_taken;  /* our own actions (from IN_DODGE) that lost their button to a row: their lines are saved too */
+/* Lantern 0.9.43: the controller's Dodge / Backstep / Sprint buttons (pad.dodge= ..., none by default) held on this
+ * read, bits 1 / 2 / 4 (BbPcPad.actions): the PC controls make each from Circle as their keys
+ * (shim/input/pad_actions_rules.h); without them each is Circle. */
+static uint8_t pad_actions;
+/* Nightwatch: the controller's quick item and personal effect buttons (pad.quick_item_1= ..., none by default) held on
+ * this read, bits 0 .. 11 (BbPcPad.items; shim/input/item_keys.cpp). They work with the PC controls off too. */
+static uint16_t pad_items;
 static int remap_row_of(int input) {
     for (int r=0;r<REMAP_ROWS;++r) if (remap_inputs[r]==input) return r;
     return -1;
@@ -523,6 +535,17 @@ static void remap_assign(int row, int button) {
             }
         }
     }
+    /* Dodge, Backstep, Sprint and the item buttons have no row here: the button is the game's now, not theirs too. */
+    for (int i=IN_DODGE;i<IN_COUNT;++i) {
+        Binding *o=&bindings[i];
+        for (int n=0;n<o->pad_count;++n) {
+            if (o->pad[n]!=button) continue;
+            memmove(&o->pad[n],&o->pad[n+1],sizeof(int)*(size_t)(o->pad_count-n-1));
+            --o->pad_count; --n;
+            remap_taken|=1u<<(i-IN_DODGE);
+            printf("Runtime: controller buttons: %s no longer on %s\n",input_names[i],remap_ini_name(button));
+        }
+    }
     t->pad_count=1; t->pad[0]=button;
     remap_touched=1;
     __atomic_add_fetch(&remap_serial,1,__ATOMIC_RELAXED);
@@ -552,7 +575,7 @@ static int remap_step(SDL_Gamepad *g, const bool *k) {
     return 1;
 }
 
-static void sample_host(PadData *d) {
+static void sample_host(PadData *d, int captured) {
     report_guest_heap();
     memset(d,0,sizeof(*d));
     d->left_x=d->left_y=d->right_x=d->right_y=128;
@@ -562,9 +585,11 @@ static void sample_host(PadData *d) {
     static int headless=-1;
     if (headless<0) { const char *value=getenv("BB_HEADLESS"); headless=value && value[0]=='1'; }
     if (headless) return;
+    pad_actions=0;
+    pad_items=0;
     SDL_Gamepad *g=current_gamepad();
     if (!bindings_ready) { load_bindings(); bindings_ready=1; }
-    if (bbgpu_overlay_captures_input()) { map_hold_reset_due=1; return; } /* settings menu or map open: neutral input */
+    if (captured) { map_hold_reset_due=1; return; } /* settings menu or map open: neutral input */
     const bool *k=SDL_WasInit(SDL_INIT_VIDEO) ? SDL_GetKeyboardState(NULL) : NULL;
     touch_now=g ? touch_side(g) : -1;
     const int remap_hold=remap_step(g,k); /* a Controller Buttons capture: the game gets nothing */
@@ -600,10 +625,17 @@ static void sample_host(PadData *d) {
         const int gestures=touch_down(g,IN_TOUCHPAD,menus);
         touch_right=touch_down(g,IN_TOUCHPAD_RIGHT,menus);
         if (gestures) d->buttons|=BTN_TOUCHPAD;
+        for (int i=IN_DODGE;i<=IN_SPRINT;++i)
+            if (pad_value(g,i,in_menu || menu_held)>30) pad_actions|=(uint8_t)(1u<<(i-IN_DODGE));
+        for (int i=IN_QUICK_ITEM_1;i<=IN_PERSONAL_EFFECT_6;++i)
+            if (pad_value(g,i,in_menu || menu_held)>30) pad_items|=(uint16_t)(1u<<(i-IN_QUICK_ITEM_1));
         if (in_menu) {
             if (menu_down&1) d->buttons|=menu_confirm;
             if (menu_down&2) d->buttons|=menu_back;
         }
+        /* In a menu a button with a default use has only that one: without this, A on Sprint confirms and goes back
+         * (Circle). A paddle's Dodge stays Circle (back). */
+        if (menus && (d->buttons || d->l2>30 || d->r2>30)) pad_actions=0;
         d->left_x=axis(SDL_GetGamepadAxis(g,SDL_GAMEPAD_AXIS_LEFTX)); d->left_y=axis(SDL_GetGamepadAxis(g,SDL_GAMEPAD_AXIS_LEFTY));
         d->right_x=axis(SDL_GetGamepadAxis(g,SDL_GAMEPAD_AXIS_RIGHTX)); d->right_y=axis(SDL_GetGamepadAxis(g,SDL_GAMEPAD_AXIS_RIGHTY));
         if (pad_deadzone) {
@@ -649,7 +681,7 @@ static void sample_host(PadData *d) {
     }
     int nk=0; if(k) SDL_GetKeyboardState(&nk);
     BbPcPad pc={.buttons=d->buttons,.lx=d->left_x,.ly=d->left_y,.rx=d->right_x,.ry=d->right_y,
-        .l2=d->l2,.r2=d->r2,.touch_count=d->touch_count};
+        .l2=d->l2,.r2=d->r2,.touch_count=d->touch_count,.actions=pad_actions,.items=pad_items};
     for(int i=0;i<d->touch_count && i<2;i++) {pc.touch[i].x=d->touches[i].x;pc.touch[i].y=d->touches[i].y;pc.touch[i].id=d->touches[i].id;}
     if (remap_hold) k=NULL, nk=0; /* the keys too (input.cpp holds them as well: runtime_pad_remap_blocking) */
     if(bbgpu_pc_input(&pc,k,nk,g!=NULL)) {
@@ -657,6 +689,9 @@ static void sample_host(PadData *d) {
         d->l2=pc.l2;d->r2=pc.r2;d->touch_count=pc.touch_count;
         for(int i=0;i<pc.touch_count && i<2;i++)d->touches[i]=(PadTouch){.x=pc.touch[i].x,.y=pc.touch[i].y,.id=pc.touch[i].id};
     } else {
+      static int told;
+      if (pad_actions && !told++) puts("Runtime: controls: pad.dodge, pad.backstep and pad.sprint press Circle with PC controls off");
+      if (pad_actions) d->buttons|=BTN_CIRCLE;
       if (k) {
         apply_keyboard(d,k);
         /* Without the PC controls the keyboard has no bindable Ping: V pings. With them, the Ping
@@ -794,7 +829,16 @@ static void touch_ids(PadData *d) {
     else if (!since) since=d->timestamp;
     d->touch_held_time=d->touch_count ? (uint32_t)(d->timestamp-since) : 0;
 }
-static int hold_after_capture;
+/* The buttons held when the settings menu or the map closes (overlay_hold.h, from Lantern a4b92fcc6): only
+ * those are kept from the game, each until let go of or for 500 ms; before, every button was zero until all
+ * were let go of, so a sprint held through the menu blocked the attack and the rest. */
+static OverlayHold overlay_hold;
+static void overlay_hold_note(OverlayHoldChange change) {
+    if (change==OVERLAY_HOLD_TAKEN) puts("Runtime: the overlay took the input, the game reads an idle pad until it closes");
+    if (change==OVERLAY_HOLD_RELEASED)
+        printf("Runtime: the overlay released the input; buttons held then (%#x) pass once let go of or after 500 ms\n",
+               (unsigned)overlay_hold.latched);
+}
 static uint32_t director_buttons, last_sample_buttons, cross_presses;
 static int director_axes[4]={-1,-1,-1,-1};
 void runtime_pad_director_press(uint32_t buttons) { __atomic_store_n(&director_buttons,buttons,__ATOMIC_RELAXED); }
@@ -911,10 +955,11 @@ static void fresh_pad_update(void) {
 
 static void sample(PadData *d) {
     fresh_pad_update();
-    sample_host(d);
-    if (bbgpu_overlay_captures_input()) {
-        hold_after_capture=1;
+    const int captured=bbgpu_overlay_captures_input();
+    sample_host(d,captured);
+    if (captured) {
         __atomic_store_n(&raw_sample_buttons,0,__ATOMIC_RELAXED); /* no stale Circle while an overlay has the pad */
+        overlay_hold_note(overlay_hold_step(&overlay_hold,1,d->timestamp,&d->buttons));
         return;
     }
     record_sample(d);
@@ -931,12 +976,11 @@ static void sample(PadData *d) {
         if ((rm & BTN_L2) && !(pressed & BTN_L2)) d->l2=0;
         if ((rm & BTN_R2) && !(pressed & BTN_R2)) d->r2=0;
     }
-    if (hold_after_capture) {
-        if (d->buttons) { d->buttons=0; d->l2=d->r2=0; }
-        else if (!raw_buttons) hold_after_capture=0; /* released for real: a masked button still held keeps the hold */
-    }
+    overlay_hold_note(overlay_hold_step(&overlay_hold,0,now_us(),&d->buttons));
+    d->l2=overlay_hold_trigger(&overlay_hold,BTN_L2,d->l2);
+    d->r2=overlay_hold_trigger(&overlay_hold,BTN_R2,d->r2);
     /* raw = before any mask; a button still held from before an overlay is not a fresh press (as for the game) */
-    __atomic_store_n(&raw_sample_buttons,hold_after_capture ? 0 : raw_buttons,__ATOMIC_RELAXED);
+    __atomic_store_n(&raw_sample_buttons,raw_buttons & ~overlay_hold.latched,__ATOMIC_RELAXED);
     if (injected.touch_side>=0) touch_click(d,injected.touch_side);
     else if ((d->buttons & BTN_TOUCHPAD) && !d->touch_count) touch_click(d,0);
     if (injected.buttons & BTN_L2) d->l2=255;
@@ -948,6 +992,7 @@ static void sample(PadData *d) {
         const int value=__atomic_load_n(&director_axes[i],__ATOMIC_RELAXED);
         if (value>=0) *axes[i]=(uint8_t)value;
     }
+    d->buttons=bbgpu_item_keys_buttons(d->buttons);
     if ((d->buttons & BTN_CROSS) && !(last_sample_buttons & BTN_CROSS))
         __atomic_add_fetch(&cross_presses,1,__ATOMIC_RELAXED);
     if (d->buttons & ~last_sample_buttons & (BTN_CROSS|BTN_CIRCLE))
@@ -1118,12 +1163,14 @@ void runtime_pad_remap_defaults(void) {
 }
 uint64_t runtime_pad_remap_serial(void) { return __atomic_load_n(&remap_serial,__ATOMIC_RELAXED); }
 int runtime_pad_remap_ini(int row, char *key, size_t key_size, char *value, size_t value_size) {
-    if (row<0 || row>=REMAP_ROWS || !key || !value || !key_size || !value_size) return 0;
+    _Static_assert(IN_COUNT-IN_DODGE==RUNTIME_PAD_OWN_ACTIONS,"the lines after the rows are our own actions'");
+    if (row<0 || row>=REMAP_ROWS+RUNTIME_PAD_OWN_ACTIONS || !key || !value || !key_size || !value_size) return 0;
     host_lock(&lock);
-    const int touched=bindings_ready && remap_touched;
+    const int input=row<REMAP_ROWS ? remap_inputs[row] : IN_DODGE+row-REMAP_ROWS;
+    const int touched=bindings_ready && (row<REMAP_ROWS ? remap_touched : (int)(remap_taken>>(input-IN_DODGE)&1));
     if (touched) {
-        const Binding *b=&bindings[remap_inputs[row]];
-        snprintf(key,key_size,"pad.%s",input_names[remap_inputs[row]]);
+        const Binding *b=&bindings[input];
+        snprintf(key,key_size,"pad.%s",input_names[input]);
         value[0]=0;
         for (int i=0;i<b->pad_count;++i) {
             const size_t used=strlen(value);

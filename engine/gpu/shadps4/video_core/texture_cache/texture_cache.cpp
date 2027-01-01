@@ -35,8 +35,11 @@
 #include "video_core/texture_cache/depth_copy_rules.h"
 #include "video_core/texture_cache/tile_manager.h"
 #include "video_core/texture_cache/view_clamp.h"
+#include "video_core/renderer_vulkan/front_upload_rule.h"
 
 namespace VideoCore {
+
+namespace FrontUpload = Vulkan::FrontUpload; // bbport BB_FRONT_UPLOADS
 
 static constexpr u64 PageShift = 12;
 static constexpr u64 NumFramesBeforeRemoval = 32;
@@ -59,6 +62,20 @@ static bool GcKeepGpuWritten() {
     static const bool enabled = [] {
         const char* env = std::getenv("BB_GC_KEEP_GPU_WRITTEN");
         return !(env && env[0] == '0');
+    }();
+    return enabled;
+}
+
+// bbport: render targets of a layout the game has left are freed once unused for a minute, with
+// room in video memory too (gc_superseded.h). BB_GC_SUPERSEDED=0: they stay, as before.
+static bool GcDropSuperseded() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("BB_GC_SUPERSEDED");
+        const bool on = !(env && env[0] == '0');
+        std::printf("Texture cache: old render targets the game has drawn others over since %s\n",
+                    on ? "are freed after 60 s unused (BB_GC_SUPERSEDED=0: they stay)"
+                       : "stay (BB_GC_SUPERSEDED=0)");
+        return on;
     }();
     return enabled;
 }
@@ -1591,6 +1608,18 @@ ImageId TextureCache::FindImageLayer(VAddr address, size_t size, u32& layer) {
     return found;
 }
 
+ImageId TextureCache::FindDepthImageAt(VAddr address, u32 width, u32 height) {
+    ImageId found{};
+    ForEachImageInRegion(address, 1, [&](ImageId image_id, Image& image) {
+        const auto& info = image.info;
+        if (info.guest_address == address && info.props.is_depth && info.size.width == width &&
+            info.size.height == height) {
+            found = image_id;
+        }
+    });
+    return found;
+}
+
 ImageId TextureCache::FindImageFromRange(VAddr address, size_t size, bool ensure_valid) {
     ImageIds image_ids;
     ForEachImageWithAddress(address, size, [&](ImageId image_id, Image& image) {
@@ -1828,7 +1857,38 @@ void TextureCache::RefreshImage(Image& image) {
                                         : "uploaded from the buffer cache");
 
     ImageTrace(image, is_gpu_dirty ? "refresh: uploaded from the buffer cache" : "refresh: uploaded");
-    scheduler.EndRendering();
+
+    // bbport BB_FRONT_UPLOADS (after Supermedo 4c59e6304 RefreshImage, a safe subset): the first
+    // upload of a texture never used before goes into the command buffer ahead of the
+    // submission's (Scheduler::FrontUploads), without ending the render pass. Which ones:
+    // front_upload_rule.h (Supermedo's conditions, and ours for the GPU-dirty flags, the source
+    // kind and writes recorded in this submission). Off (BB_FRONT_UPLOADS=0, small GPUs): the
+    // upload in line, as before.
+    using FrontUpload::Refusal;
+    const bool front_on = scheduler.FrontUploads();
+    FrontUpload::Inputs front_in{};
+    Refusal front_refusal = Refusal::Off;
+    if (front_on) {
+        const auto* backing = image.backing;
+        front_in.enabled = true;
+        front_in.has_backing = backing != nullptr;
+        front_in.samples_match = backing && backing->num_samples == image.info.num_samples;
+        front_in.undefined_layout = backing && backing->state.layout == vk::ImageLayout::eUndefined;
+        front_in.no_subresource_states = backing && backing->subresource_states.empty();
+        front_in.gpu_modified = is_gpu_modified;
+        front_in.gpu_dirty = is_gpu_dirty;
+        front_in.maybe_gpu_dirty = True(image.flags & ImageFlagBits::MaybeGpuDirty);
+        front_in.render_target = image.usage.render_target;
+        front_in.depth_target = image.usage.depth_target;
+        front_in.storage = image.usage.storage;
+        front_in.vo_surface = image.usage.vo_surface;
+        front_in.scene_proxy = image.scene_proxy;
+        front_refusal = FrontUpload::DecideImage(front_in);
+    }
+    const bool front_candidate = front_on && front_refusal == Refusal::None;
+    if (!front_candidate) {
+        scheduler.EndRendering();
+    }
 
     std::optional<BbStats::Timer> part_timer{std::in_place, BbStats::t_refresh_obtain};
     BbSections::Scope obtain_scope{BbSections::RefreshObtain};
@@ -1839,13 +1899,42 @@ void TextureCache::RefreshImage(Image& image) {
         auto& stream = buffer_cache.GetStreamBuffer();
         source = {&stream, stream.Copy(keycaps.data(), keycaps.size(), 256)};
     } else {
-        source = buffer_cache.ObtainBufferForImage(image.info.guest_address, image.info.guest_size);
+        source = buffer_cache.ObtainBufferForImage(image.info.guest_address, image.info.guest_size,
+                                                   front_candidate ? &front_in.source : nullptr);
     }
     const auto [in_buffer, in_offset] = source;
+    bool front = false;
+    if (front_candidate) {
+        if (front_in.source != FrontUpload::Source::Other) {
+            front_in.region_gpu_modified = buffer_cache.IsRegionGpuModified(
+                image.info.guest_address, image.info.guest_size);
+            front_in.written_this_submission =
+                runtime.WrittenThisSubmission(in_buffer, in_offset, image.info.guest_size);
+            // By guest address too: the in-place arena and the guest chunk buffer map the same
+            // memory, and the written ranges above are by buffer.
+            front_in.guest_written_this_submission = buffer_cache.GuestWrittenInSubmission(
+                image.info.guest_address, image.info.guest_size);
+            if (Vulkan::Runtime::FrontVerify() && !front_in.written_this_submission &&
+                runtime.IsBufferAccessed(in_buffer, in_offset, image.info.guest_size)) {
+                std::printf("Front uploads verify: image %#llx: the barrier tracker has a write "
+                            "to its source the submission's written ranges do not\n",
+                            static_cast<unsigned long long>(image.info.guest_address));
+            }
+        }
+        front_refusal = FrontUpload::Decide(front_in);
+        front = front_refusal == Refusal::None;
+        if (!front) {
+            scheduler.EndRendering();
+        }
+    }
+    if (front_on) {
+        NoteFrontUpload(front_refusal);
+    }
     obtain_scope.End();
     part_timer.emplace(BbStats::t_refresh_detile);
     BbSections::Scope detile_scope{BbSections::RefreshDetile};
-    const auto [buffer, offset] = tile_manager.DetileImage(in_buffer, in_offset, WholeInfo(image), image.info.skip_levels);
+    const auto [buffer, offset] = tile_manager.DetileImage(in_buffer, in_offset, WholeInfo(image),
+                                                           image.info.skip_levels, front);
     detile_scope.End();
     part_timer.reset();
     for (auto& copy : image_copies) {
@@ -1853,7 +1942,41 @@ void TextureCache::RefreshImage(Image& image) {
     }
 
     BB_SECTION(RefreshUpload);
-    runtime.UploadImage(&image, buffer, image_copies);
+    if (front) {
+        runtime.UploadImageFront(&image, buffer, image_copies);
+    } else {
+        runtime.UploadImage(&image, buffer, image_copies);
+    }
+}
+
+void TextureCache::NoteFrontUpload(FrontUpload::Refusal refusal) {
+    // Off never reaches here (FrontUploads() false: nothing is counted).
+    ++front_counts[static_cast<size_t>(refusal)];
+}
+
+void TextureCache::LogFrontUploads() {
+    // bbport BB_FRONT_UPLOADS: every 600 frames when the numbers changed (with BB_FRAME_STATS:
+    // every 600 frames), totals since the start.
+    if (!scheduler.FrontUploads()) {
+        return;
+    }
+    const u32 frame = BbStats::frame_number.load(std::memory_order_relaxed);
+    if (frame - front_log_frame < 600) {
+        return;
+    }
+    front_log_frame = frame;
+    if (front_counts == front_logged && !BbStats::enabled) {
+        return;
+    }
+    front_logged = front_counts;
+    using FrontUpload::Refusal;
+    const auto count = [&](Refusal refusal) {
+        return static_cast<unsigned long long>(front_counts[static_cast<size_t>(refusal)]);
+    };
+    std::printf("Front uploads: %llu taken; refused: state %llu, flags %llu, usage %llu, "
+                "source %llu, GPU-written %llu (BB_FRONT_UPLOADS)\n",
+                count(Refusal::None), count(Refusal::State), count(Refusal::Flags),
+                count(Refusal::Usage), count(Refusal::Source), count(Refusal::GpuWritten));
 }
 
 vk::Sampler TextureCache::GetSampler(const AmdGpu::Sampler& sampler,
@@ -1886,6 +2009,7 @@ void TextureCache::RegisterImage(ImageId image_id) {
     ASSERT_MSG(False(image.flags & ImageFlagBits::Registered),
                "Trying to register an already registered image");
     image.flags |= ImageFlagBits::Registered;
+    WatchIfRemade(image);
     ++registry_generation;
     if (!gc_freed_at.empty()) {
         const auto it =
@@ -1921,6 +2045,7 @@ void TextureCache::UnregisterImage(ImageId image_id) {
     ImageTrace(image, "unregistered");
     ASSERT_MSG(True(image.flags & ImageFlagBits::Registered),
                "Trying to unregister an already unregistered image");
+    NoteOverwritesOf(image_id);
     image.flags &= ~ImageFlagBits::Registered;
     ++registry_generation;
     lru_cache.Free(image.lru_id);
@@ -2093,6 +2218,127 @@ void TextureCache::MarkDirtyIfEdgesModified(Image& image) {
             image.flags |= ImageFlagBits::CpuDirty;
             g_vfy.edge_dirty.fetch_add(1, std::memory_order_relaxed);
         }
+    }
+}
+
+GcSuperseded::Target TextureCache::SupersededView(const Image& image) const {
+    const ImageInfo& info = image.info;
+    u64 texels = 0;
+    for (u32 level = 0; level < info.resources.levels; ++level) {
+        texels += u64{std::max(info.size.width >> level, 1u)} *
+                  std::max(info.size.height >> level, 1u) * std::max(info.size.depth >> level, 1u);
+    }
+    // Of a block-compressed image nothing is known here: all padding (the GPU does not draw them).
+    const u64 used =
+        info.props.is_block ? 0 : texels * info.resources.layers * info.num_bits / 8;
+    return {
+        .memory = {info.guest_address, info.guest_address + info.guest_size},
+        .padding = info.guest_size > used ? info.guest_size - used : 0,
+        .written = image.tick_written,
+        .last_used = std::max(image.tick_accessed_last, image.tick_written),
+        .gpu_written = True(image.flags & ImageFlagBits::GpuModified),
+        .depth = info.props.is_depth != 0,
+        .multisampled = info.num_samples != 1,
+        .tiled = info.props.is_tiled != 0,
+        .guest_wrote = True(image.flags & (ImageFlagBits::CpuDirty | ImageFlagBits::MaybeCpuDirty)) ||
+                       image.track_addr != info.guest_address ||
+                       image.track_addr_end != info.guest_address + info.guest_size,
+        // Not its scene proxies: they are the image's own and go with it (DeleteImage).
+        .referenced = image.binding.is_bound || image.binding.is_target || image.usage.vo_surface,
+    };
+}
+
+bool TextureCache::IsSuperseded(ImageId image_id) {
+    const Image& image = slot_images[image_id];
+    GcSuperseded::Target target = SupersededView(image);
+    if (!GcSuperseded::Candidate(target)) {
+        return false;
+    }
+    {
+        std::unique_lock lk{download_images_mutex};
+        target.referenced = download_images.contains(image_id);
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    boost::container::small_vector<GcSuperseded::Overwrite, 32> writes(image.lost.begin(),
+                                                                       image.lost.end());
+    ForEachImageInRegion(image.info.guest_address, image.info.guest_size,
+                         [&](ImageId other_id, Image& other) {
+                             const auto view = SupersededView(other);
+                             if (other_id != image_id &&
+                                 GcSuperseded::Overwrites(view, target.last_used)) {
+                                 writes.push_back({view.memory, view.written, view.padding});
+                             }
+                         });
+    const bool superseded = GcSuperseded::Superseded(target, {writes.data(), writes.size()});
+    const u64 ns = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                           std::chrono::steady_clock::now() - t0)
+                           .count());
+    BbStats::gc_superseded_checks.fetch_add(1, std::memory_order_relaxed);
+    BbStats::gc_superseded_ns.fetch_add(ns, std::memory_order_relaxed);
+    if (ns > BbStats::gc_superseded_max_ns.load(std::memory_order_relaxed)) {
+        BbStats::gc_superseded_max_ns.store(ns, std::memory_order_relaxed);
+    }
+    return superseded;
+}
+
+void TextureCache::NoteOverwritesOf(ImageId image_id) {
+    const auto freed = SupersededView(slot_images[image_id]);
+    if (!GcSuperseded::Overwrites(freed, 0)) {
+        return;
+    }
+    ForEachImageInRegion(
+        freed.memory.begin, freed.memory.end - freed.memory.begin, [&](ImageId id, Image& image) {
+            const auto view = SupersededView(image);
+            if (id == image_id || !view.gpu_written || view.depth ||
+                !GcSuperseded::Overwrites(freed, view.last_used)) {
+                return;
+            }
+            std::erase_if(image.lost, [&](const auto& o) { return o.written <= view.last_used; });
+            // Past the cap nothing is noted: the image is only kept longer.
+            if (image.lost.size() < 32) {
+                image.lost.push_back({freed.memory, freed.written, freed.padding});
+            }
+        });
+}
+
+/// bbport: a hash of 64 samples across a range of guest memory: whether the guest wrote new data
+/// there (cheap enough for each image freed, unlike a hash of its 8-16 MiB).
+static u64 SampleGuest(VAddr address, u64 size) {
+    std::array<u8, 64 * 64> samples{};
+    const u64 step = std::max<u64>(size / 64, 64);
+    auto* memory = Core::Memory::Instance();
+    for (u64 i = 0; i < 64 && i * step + 64 <= size; ++i) {
+        memory->ReadBacking(address + i * step, samples.data() + i * 64, 64);
+    }
+    return XXH3_64bits(samples.data(), samples.size());
+}
+
+void TextureCache::RememberSuperseded(const Image& image) {
+    superseded_ring[superseded_next++ % superseded_ring.size()] = {
+        .address = image.info.guest_address,
+        .guest_hash = SampleGuest(image.info.guest_address, image.info.guest_size),
+        .size = image.info.guest_size,
+        .format = image.info.pixel_format,
+    };
+}
+
+void TextureCache::WatchIfRemade(Image& image) {
+    if (superseded_next == 0) {
+        return;
+    }
+    for (auto& freed : superseded_ring) {
+        if (freed.address != image.info.guest_address || freed.size != image.info.guest_size ||
+            freed.format != image.info.pixel_format) {
+            continue;
+        }
+        const bool new_data = freed.guest_hash != SampleGuest(freed.address, freed.size);
+        freed = {};
+        if (new_data) {
+            NoteRemadeUse(image, GcSuperseded::FirstUse::GuestData);
+        } else {
+            image.remade_watch = 2;
+        }
+        return;
     }
 }
 
@@ -2271,6 +2517,7 @@ void TextureCache::GarbageCollectImages() {
     constexpr u32 StaleSeconds = 60;
     const u64 idle_long_tick = gc_tick_at_second.TickSecondsAgo(second, StaleSeconds);
     u32 visited = 0;
+    u32 superseded_checks = 0;
     lru_cache.ForEachItemBelow(below_tick, [&](ImageId image_id) {
         // Images that cannot go now (bound, in use, GPU-written) are passed over but still count
         // here.
@@ -2298,18 +2545,30 @@ void TextureCache::GarbageCollectImages() {
         }
         // bbport: the background rule frees only what the GPU never wrote (render and depth
         // targets, compute outputs stay), before anything below can touch the image's flags.
-        if (background &&
+        // A render target of a layout the game has left goes at every level and is never written
+        // back: its memory is other images' now. After 16 checks the pass ends, the next one (tens
+        // a frame) goes on from here: passed over instead, the rest would wait for the rule's idle
+        // time again.
+        bool superseded = false;
+        if (GcDropSuperseded() && idle_long_tick != 0 && image.lru_touched_tick < idle_long_tick &&
+            True(image.flags & ImageFlagBits::GpuModified)) {
+            if (superseded_checks++ == 16) {
+                return true;
+            }
+            superseded = IsSuperseded(image_id);
+        }
+        if (background && !superseded &&
             !GcPolicy::BackgroundMayFree(True(image.flags & ImageFlagBits::GpuModified))) {
             return keep();
         }
         // bbport (visy 080567ecc): an edge write means the guest reused the memory since: nothing
         // of the GPU's to keep there.
-        if (GcVerify()) {
+        if (!superseded && GcVerify()) {
             MarkDirtyIfEdgesModified(image);
         }
         // bbport: GPU-written but not clean (the guest wrote into its memory): freeing it would
         // restore stale guest bytes over what only the GPU held (GcEvict::Decide).
-        if (GcKeepGpuWritten()) {
+        if (!superseded && GcKeepGpuWritten()) {
             const bool gpu_written = True(image.flags & ImageFlagBits::GpuModified);
             const GcEvict::Verdict verdict = GcEvict::Decide(
                 {.gpu_modified = gpu_written,
@@ -2329,7 +2588,7 @@ void TextureCache::GarbageCollectImages() {
         }
         // Depth/stencil targets and shadow maps are GPU-only and never read back by the CPU: they
         // go without a write-back (from Mrsuss60/bloodborne_pc_windows_port PR #89 by ALuaNegra).
-        if (image.SafeToDownload() && !image.info.props.is_depth) {
+        if (!superseded && image.SafeToDownload() && !image.info.props.is_depth) {
             // GPU-written: their contents exist only here, and a write-back waits for the GPU
             // (the frame stalls). They stay until the usage is past the budget itself; then one a
             // frame is written back and goes.
@@ -2425,6 +2684,14 @@ void TextureCache::GarbageCollectImages() {
         }
         const u64 bytes = image.backing ? image.GetHostImageSize() : 0;
         gc_quota.Take(bytes);
+        if (superseded) {
+            RememberSuperseded(image);
+            // The metadata records stay (DeleteImage takes them out): a newer target may use the
+            // same surface, and a clear of it by the game would be missed.
+            image.info.meta_info = {};
+            BbStats::gc_superseded_freed.fetch_add(1, std::memory_order_relaxed);
+            BbStats::gc_superseded_freed_bytes.fetch_add(bytes, std::memory_order_relaxed);
+        }
         if (background) {
             // Not the pressure report's: the per-minute "GPU memory:" line's.
             BbStats::gc_background_freed.fetch_add(1, std::memory_order_relaxed);
@@ -2534,6 +2801,7 @@ void TextureCache::RunGarbageCollector() {
     SCOPE_EXIT {
         ++gc_tick;
     };
+    LogFrontUploads(); // bbport BB_FRONT_UPLOADS
     // bbport (GPU hang guard): this frame's submission tick (GcRecentFrames), and the images
     // deleted long enough ago (ImageFreeDelayFrames).
     sched_tick_at_gc[gc_tick % sched_tick_at_gc.size()] = scheduler.CurrentTick();

@@ -20,6 +20,9 @@ namespace BloodborneLauncher.Views
     /// </summary>
     public sealed class ControlsPage : LauncherPage
     {
+        public override bool ShowsIni => true;
+        public override bool Capturing => _target != null || _padInput != null;
+
         private readonly StackPanel _table = new();
         private readonly InfoBar _conflicts;
         private readonly TextBox _search;
@@ -107,10 +110,16 @@ namespace BloodborneLauncher.Views
             IniToggle(SymbolRegular.ArrowSwap24, L.T("Swap sticks"), L.T("Move with the right stick and look with the left"), "pad_swap_sticks", changed: () => Rebuild());
             IniToggle(SymbolRegular.ArrowBidirectionalLeftRight24, L.T("Invert camera left / right"), L.T("The camera stick's horizontal direction"), "pad_invert_look_x");
             IniToggle(SymbolRegular.ArrowBidirectionalUpDown24, L.T("Invert camera up / down"), L.T("The camera stick's vertical direction"), "pad_invert_look_y");
+            IniToggle(SymbolRegular.ArrowUp24, L.T("Jump on L3"), L.T("Jump with L3 (keyboard: the Left stick click key) while sprinting. The roll button then only rolls."), "jump_l3");
             SliderRow(SymbolRegular.CircleSmall24, L.T("Stick dead zone"),
                 L.T("Ignores small stick movement, for sticks that drift. 0 = off (the game's own)"), 0, 30, 1,
                 () => double.TryParse(Ini.Get("pad_deadzone", "0"), out var v) ? v : 0,
                 v => Ini.Set("pad_deadzone", ((int)Math.Round(v)).ToString()), format: "0'%'");
+
+            Group(L.T("Items"));
+            IniToggle(SymbolRegular.Flash24, L.T("Quick item keys use the item"),
+                L.T("A key or button for Quick item 1 to 6 selects the slot and uses the item at once. Off: it only selects, and Use item uses it"),
+                "item_keys_use");
 
             // ==================== Bindings ====================
             var header = new Grid { Margin = new Thickness(2, 24, 0, 8) };
@@ -243,7 +252,9 @@ namespace BloodborneLauncher.Views
                 _padState = state;
             };
             activity.Start();
-            Ws.PortChanged += () => { Rebuild(); FillProfiles(); };
+            void PortChanged() { Rebuild(); FillProfiles(); }
+            Ws.PortChanged += PortChanged;
+            OnRetire(() => { Ws.PortChanged -= PortChanged; status.Stop(); activity.Stop(); _padTimer.Stop(); });
             Rebuild();
             FillProfiles();
         }
@@ -345,13 +356,13 @@ namespace BloodborneLauncher.Views
 
                     var keys = Cell(control, usage);
                     keys.IsEnabled = pcControls;
-                    _table.Children.Add(TableRow(name, keys, PadCell(control), reset));
+                    _table.Children.Add(TableRow(name, keys, PadCell(control, pcControls), reset));
                 }
             }
 
             var shared = usage.Where(u => u.Value.Any(a => u.Value.Any(b => a != b && InputMap.SharedConflict(a, b))))
                 .Select(u => $"{InputMap.Display(u.Key)} ({string.Join(", ", u.Value.Where(a => u.Value.Any(b => a != b && InputMap.SharedConflict(a, b))).Select(c => c.Label))})").ToList();
-            var reserved = usage.Keys.Where(InputMap.Reserved.ContainsKey).Select(k => InputMap.Reserved[k]).ToList();
+            var reserved = usage.Keys.Where(k => InputMap.IsReserved(k, Ini.Get("menu_key", "Insert"))).Select(InputMap.ReservedText).ToList();
             var lines = new List<string>();
             if (shared.Count > 0) lines.Add(L.T("Used by more than one action: ") + string.Join("; ", shared));
             if (reserved.Count > 0) lines.Add(L.T("Also used by the port: ") + string.Join("; ", reserved));
@@ -407,7 +418,7 @@ namespace BloodborneLauncher.Views
             foreach (var name in names)
             {
                 var others = usage.TryGetValue(name, out var list) ? list.Where(c => c != control && InputMap.SharedConflict(control, c)).ToList() : new List<ControlDef>();
-                var reserved = InputMap.Reserved.TryGetValue(name, out var why) ? why : null;
+                var reserved = InputMap.IsReserved(name, Ini.Get("menu_key", "Insert")) ? InputMap.ReservedText(name) : null;
 
                 var label = new TextBlock { Text = InputMap.Display(name), FontSize = 12, VerticalAlignment = VerticalAlignment.Center };
                 label.SetResourceReference(TextBlock.FontFamilyProperty, "MonoFont");
@@ -504,7 +515,7 @@ namespace BloodborneLauncher.Views
         // ---------------------------------------------------------------- storing
 
         /// <summary>The controller column: the button that does this action, changeable when it is a PS4 button.</summary>
-        private FrameworkElement PadCell(ControlDef control)
+        private FrameworkElement PadCell(ControlDef control, bool pcControls)
         {
             if (PadMap.InputFor(control) is not { } input)
             {
@@ -519,19 +530,24 @@ namespace BloodborneLauncher.Views
             // opened under the pointer and picked whatever the release landed on).
             var current = PadMap.First(Ini, input);
             var menu = PadMap.IsMenu(input);
+            var split = PadMap.IsSplit(input);
             // The map: "Hold ..." while its button is the game's too (a tap stays the game's).
             var shown = current.Length == 0 ? null
                 : PadMap.IsMap(input) && PadMap.MapButtonShared(Ini) ? L.F($"Hold {PadMap.Label(current)}")
                 : PadMap.Label(current);
             var chip = new Wpf.Ui.Controls.Button
             {
-                Content = shown ?? (input is "ping" or "gather" ? control.Pad : menu ? L.T("As in the world") : L.T("Not bound")),
+                Content = shown ?? (input is "ping" or "gather" ? control.Pad : menu ? L.T("As in the world")
+                    : split ? L.T("Not bound (Circle does it)") : L.T("Not bound")),
                 Icon = Icon(SymbolRegular.XboxController24),
                 Padding = new Thickness(8, 3, 10, 3),
                 FontSize = 12.5,
                 VerticalAlignment = VerticalAlignment.Center,
                 HorizontalAlignment = HorizontalAlignment.Left,
-                ToolTip = input == "ping"
+                ToolTip = split ? PadMap.SplitTip(input)
+                    : PadMap.IsItem(input)
+                    ? L.T("A controller button of its own for this slot. It works with PC controls off too. Click, then press a button on the pad.")
+                    : input == "ping"
                     ? L.T("A controller button of its own for Ping (Touchpad + R3 always works too). Click, then press a button on the pad.")
                     : input == "gather"
                     ? L.T("A controller button of its own for Gather the party (Touchpad + L3 always works too). Click, then press a button on the pad.")
@@ -542,6 +558,11 @@ namespace BloodborneLauncher.Views
                     : L.F($"The controller button for this action (the game's {control.Pad}). Click, then press a button on the pad."),
             };
             if (!PadMap.IsDefault(Ini, input)) chip.FontWeight = FontWeights.SemiBold;
+            if (split && !pcControls)
+            {
+                chip.IsEnabled = false;
+                ToolTipService.SetShowOnDisabled(chip, true);
+            }
             chip.Click += (_, _) => BeginPadCapture(control, input);
             return chip;
         }

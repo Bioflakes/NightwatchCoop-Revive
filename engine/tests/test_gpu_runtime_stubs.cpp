@@ -110,11 +110,17 @@ int runtime_savepolicy_check(const char*, const char*, int, SavePolicyCheck*) { 
 const char* runtime_savepolicy_dir(void) { return "savedata"; }
 const char* runtime_symbol(const char*) { return nullptr; }
 int runtime_win_thread_name(uint32_t, char*, size_t) { return 0; }
+uint32_t runtime_win_tls_slot(void) { return 0xffffffffu; }  // no guest threads: TlsGetValue gives null
 void runtime_rwlock_census(uint64_t* live, uint64_t* found, uint64_t* steps) { *live = *found = *steps = 0; }
 void runtime_sema_census(uint64_t* live, uint64_t* found, uint64_t* steps) { *live = *found = *steps = 0; }
 void runtime_thread_census(uint64_t* made, uint64_t* finished, uint64_t* found, uint64_t* steps) {
     *made = *finished = *found = *steps = 0;
 }
 uint64_t runtime_memory_regions() { return 0; }
+int (*runtime_dcx_unpacks)(const uint8_t*, size_t, uint32_t);
+int (*runtime_file_redirect_drop)(const char*) = nullptr;
+int runtime_file_note_damaged(const char*, const char*) { return 0; }
+const char* runtime_file_skipped(unsigned) { return nullptr; }
+int runtime_file_damaged_certain(void) { return 0; }
 }
 

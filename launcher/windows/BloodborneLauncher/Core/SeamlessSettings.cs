@@ -192,6 +192,20 @@ public static partial class SeamlessSettings
         return name;
     }
 
+    /// <summary>0.3.4 took 9308 as a party port, and its own "Move" fix saved it when 9307 was busy; it is the discovery
+    /// port and is refused now (<see cref="Validate"/>). A saved one is changed once to the default, as the engine reads it;
+    /// one typed afterwards gets the message. True when the port was changed.</summary>
+    public static bool MoveDiscoveryPort(LauncherSettings s)
+    {
+        if (s.Bool(DiscoveryPortMarker)) return false;
+        s.Set(DiscoveryPortMarker, true);
+        if (!int.TryParse(s.Str("party_port"), out var port) || port != PartyDiscovery.Port) return false;
+        s.Set("party_port", NetworkRoute.DefaultPort.ToString());
+        return true;
+    }
+
+    private const string DiscoveryPortMarker = "party_port_9308_moved";
+
     /// <summary>The password is optional for everyone: a host without one is joined by its party code, or by plain address
     /// when it shows the party (bbport.ini party_open). Only a password of nothing but spaces is refused.</summary>
     public static string? Validate(LauncherSettings s)
@@ -204,6 +218,8 @@ public static partial class SeamlessSettings
         if (s.Str("party_port").Length > 0 &&
             (!int.TryParse(s.Str("party_port"), out var port) || port is < 1 or > 65535))
             return L.T("Party port must be between 1 and 65535.");
+        if (int.TryParse(s.Str("party_port"), out var taken) && taken == PartyDiscovery.Port)
+            return L.F($"Port {PartyDiscovery.Port} is used to find parties on your network. Choose another party port.");
         if (s.Str("party_mode") == "join" && Code(s).Trim().Length == 0)
             return L.T("Enter the host's party code or address before joining.");
         var code = Code(s);
@@ -215,6 +231,7 @@ public static partial class SeamlessSettings
     /// <summary>A join the launcher starts with a code of its own, for the one start it is set around: the code and the
     /// password stay in memory and go to the game's environment, never into the saved settings.</summary>
     public static (string Code, string Password)? PendingJoin { get; set; }
+    public static JoinOverrides PendingOff { get; set; }
 
     /// <summary>The start PendingJoin is set around joins as an invader (visy 0.7.8 invasions, docs/party/invasions.md): the
     /// game gets BB_PARTY_INVADE=1 and no password (an invader never sends one; the host's Allow invaders admits it).</summary>
@@ -292,7 +309,7 @@ public static partial class SeamlessSettings
         // The host this start joins, for a join again after building the host's world (WorldRejoin); not for an invasion.
         // The host's options go with it: the join again starts with the same ones.
         if (!forStart) { }
-        else if (s.Str("party_mode") == "join" && !(PendingInvade && PendingJoin != null)) WorldRejoin.Started(Code(s).Trim(), Password(s), hostOptions);
+        else if (s.Str("party_mode") == "join" && !(PendingInvade && PendingJoin != null)) WorldRejoin.Started(Code(s).Trim(), Password(s), hostOptions, PendingOff);
         else WorldRejoin.Forget();
         // Online features (friends.md F): a join with an Internet party code lets the title say when the host isn't hosting.
         if (forStart && s.Str("party_mode") == "join" && !(PendingInvade && PendingJoin != null))

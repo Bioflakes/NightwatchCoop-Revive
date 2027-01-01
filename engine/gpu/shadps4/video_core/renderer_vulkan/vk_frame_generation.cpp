@@ -15,6 +15,7 @@
 #include "bbport_settings.h"
 #include "common/thread.h"
 #include "lantern_pacing.h"
+#include "lantern_frame_gen_pacing.h"
 #include "core/emulator_settings.h"
 #include "ffx_vk_fsr3_3_1_5_bridge.h"
 #include "video_core/host_shaders/frame_gen_compose_comp.h"
@@ -77,8 +78,7 @@ FrameGenerator::~FrameGenerator() {
 }
 
 bool FrameGenerator::Enabled() const {
-    if (failed || BbSettings::Get().frame_gen.load(std::memory_order_relaxed) !=
-                      BbSettings::FrameGenFsr3) {
+    if (failed || !BuiltInWanted()) {
         return false;
     }
     const s64 until = paused_until_ns.load(std::memory_order_relaxed);
@@ -87,9 +87,25 @@ bool FrameGenerator::Enabled() const {
                    .count() >= until;
 }
 
+int FrameGenerator::SessionSetting() {
+    const auto& s = BbSettings::Get();
+    return s.fsr_fg_running.load(std::memory_order_relaxed) ? int(BbSettings::FrameGenFsr)
+                                                             : s.frame_gen.load(std::memory_order_relaxed);
+}
+
+bool FrameGenerator::BuiltInWanted() {
+    const int setting = SessionSetting();
+    return !FsrSdkWanted() &&
+           (setting == BbSettings::FrameGenFsr3 || setting == BbSettings::FrameGenFsr);
+}
+
+bool FrameGenerator::FsrSdkWanted() {
+    return BbSettings::Get().fsr_fg_running.load(std::memory_order_relaxed);
+}
+
 bool FrameGenerator::DlssWanted() {
     const auto& s = BbSettings::Get();
-    return s.frame_gen.load(std::memory_order_relaxed) == BbSettings::FrameGenDlss &&
+    return SessionSetting() == BbSettings::FrameGenDlss &&
            s.dlss_fg_supported.load(std::memory_order_relaxed);
 }
 
@@ -192,16 +208,27 @@ void FrameGenerator::Idle(const char* reason) {
 std::optional<FrameGenerator::Job> FrameGenerator::Prepare(vk::Extent2D display,
                                                            vk::Format view_format, bool hdr,
                                                            bool other_scaler, u64 tick) {
-    const int setting = BbSettings::Get().frame_gen.load(std::memory_order_relaxed);
-    const bool dlss = setting == BbSettings::FrameGenDlss;
-    if (setting != last_setting) {
-        if (last_setting >= 0 || setting != BbSettings::FrameGenOff) {
-            std::printf("Frame generation: %s\n",
-                        setting == BbSettings::FrameGenFsr3 ? "FSR 3.1 selected"
-                        : dlss                              ? "DLSS selected"
-                                                            : "off");
+    const int setting = SessionSetting();
+    const bool sdk = FsrSdkWanted();
+    const bool dlss = setting == BbSettings::FrameGenDlss || sdk;
+    const bool builtin = BuiltInWanted();
+    const int shown_setting = setting == BbSettings::FrameGenFsr && !sdk ? -2 : setting;
+    if (shown_setting != last_setting) {
+        if (last_setting != -1 || setting != BbSettings::FrameGenOff) {
+            const char* problem = BbSettings::Get().fsr_fg_problem.load(std::memory_order_relaxed);
+            if (setting == BbSettings::FrameGenFsr) {
+                std::printf("Frame generation: %s%s\n",
+                            sdk ? "AMD FSR Frame Generation (FSR SDK) selected"
+                                : "AMD FSR Frame Generation unavailable, built-in FSR 3.1 instead: ",
+                            sdk ? "" : problem ? problem : "restart the game with it selected");
+            } else {
+                std::printf("Frame generation: %s\n",
+                            setting == BbSettings::FrameGenFsr3 ? "FSR 3.1 selected"
+                            : dlss                              ? "DLSS selected"
+                                                                : "off");
+            }
         }
-        last_setting = setting;
+        last_setting = shown_setting;
         need_reset = true;
         if (setting == BbSettings::FrameGenOff) {
             running = false;
@@ -220,17 +247,19 @@ std::optional<FrameGenerator::Job> FrameGenerator::Prepare(vk::Extent2D display,
     last_prepare = now;
     const bool inputs = inputs_ready, hudless = hudless_ready;
     inputs_ready = hudless_ready = false;
-    if ((setting != BbSettings::FrameGenFsr3 && !dlss) || (!dlss && failed)) {
+    if ((!builtin && !dlss) || (!dlss && failed)) {
         need_reset = true;
         return std::nullopt;
     }
     const char* why = nullptr;
-    if (dlss && !DlssWanted()) {
+    if (dlss && !sdk && !DlssWanted()) {
         // bbport: Streamline not loaded at start, or DLSS-G not supported here (the menu says why).
         const char* problem = BbSettings::Get().dlss_fg_problem.load(std::memory_order_relaxed);
         why = problem ? problem : "DLSS Frame Generation is not loaded (restart with it selected)";
     } else if (!dlss && !Enabled()) {
         why = "paused (presenting could not keep up)";
+    } else if (hdr && sdk) {
+        why = "HDR output is on";
     } else if (hdr && dlss && !DlssFrameGenHdr()) {
         // FSR 3.1 interpolates the 8-bit frame before the HDR encode, which then encodes the
         // generated frame with the real one's gain map (Presenter::PresentHdr); a 10-bit frame
@@ -289,6 +318,7 @@ std::optional<FrameGenerator::Job> FrameGenerator::Prepare(vk::Extent2D display,
     job.frame_ms = frame_ms;
     job.view_format = view_format;
     job.dlss = dlss;
+    job.sdk = sdk;
     job.camera = input_camera;
     if (dlss) {
         job.present = false; // DLSS-G presents its own frames: no generated presentation frame
@@ -300,7 +330,7 @@ std::optional<FrameGenerator::Job> FrameGenerator::Prepare(vk::Extent2D display,
             started_logged = true;
             std::printf("Frame generation: %s, %ux%u interpolated from %ux%u motion and "
                         "depth, UI from the real frame (HUD-less copy), present mode %s\n",
-                        dlss ? "DLSS (Streamline)" : "FSR 3.1, 2x", width, height, render_width,
+                        sdk ? "AMD FSR SDK" : dlss ? "DLSS (Streamline)" : "FSR 3.1, 2x", width, height, render_width,
                         render_height, std::string(EmulatorSettings.GetPresentMode()).c_str());
         } else {
             std::printf("Frame generation: running again\n");
@@ -310,6 +340,8 @@ std::optional<FrameGenerator::Job> FrameGenerator::Prepare(vk::Extent2D display,
     // DLSS-G says itself when its frames are shown (DlssFrameGen::AfterPresent).
     if (!dlss) {
         BbSettings::Get().frame_gen_multiplier.store(2, std::memory_order_relaxed);
+        // The built-in frames pass the overlay, which counts them itself (FpsCounter): no reported rate.
+        BbSettings::Get().frame_gen_shown_fps.store(0.0f, std::memory_order_relaxed);
         BbSettings::Get().frame_gen_active.store(true, std::memory_order_relaxed);
     }
     return job;
@@ -688,6 +720,44 @@ bool FrameGenerator::ShouldPresentGenerated() {
 }
 
 void FrameGenerator::WaitForRealSlot(Clock::time_point shown) {
+    // Nightwatch (Lantern a4b92fcc6, lantern_frame_gen_pacing.h RealSlotNs; BB_FG_PACING=0 off in
+    // the flip loop): while the flips are locked to the display's vblanks (2+ refreshes a game
+    // frame), the real frame goes just past the vblank after the one the generated frame was
+    // presented for, so each is shown for the same number of refreshes. Else (no lock, DLSS, a
+    // variable refresh display) half the game's frame interval after the generated one, as before.
+    std::int64_t slot = 0;
+    const long long locked_period =
+        BbSettings::Get().frame_gen_locked_period_ns.load(std::memory_order_relaxed);
+    const auto ns = [](Clock::time_point t) {
+        return std::int64_t(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count());
+    };
+    const auto now = Clock::now();
+    if (locked_period > 0) {
+        if (const auto vblank = LanternPacing::Vblank()) {
+            slot = LanternFrameGenPacing::RealSlotNs(ns(now), ns(vblank->last),
+                                                     vblank->period.count(), locked_period);
+            // A stale prediction never holds the real frame past one game frame.
+            if (slot != 0 && slot - ns(now) > locked_period) {
+                slot = 0;
+            }
+        }
+    }
+    const int by_vblank = slot != 0 ? 1 : 0;
+    if (by_vblank != slot_by_vblank && slot_reports < 8) {
+        ++slot_reports;
+        std::printf("Frame generation: %s\n",
+                    by_vblank ? "the real frame goes just after the vblank that follows the "
+                                "generated one (flips locked to the display's vblanks)"
+                              : "the real frame goes half the game's frame interval after the "
+                                "generated one (no vblank lock to place it by)");
+        std::fflush(stdout);
+    }
+    slot_by_vblank = by_vblank;
+    if (slot != 0) {
+        LanternPacing::WaitUntil(Clock::time_point(std::chrono::nanoseconds(slot)), true);
+        return;
+    }
     if (interval_ms <= 0.0) {
         return;
     }
@@ -698,7 +768,7 @@ void FrameGenerator::WaitForRealSlot(Clock::time_point shown) {
 }
 
 void FrameGenerator::OnRealPresented(Clock::time_point start, bool generated_shown,
-                                     bool generated_made) {
+                                     bool generated_made, bool generated_reached) {
     const auto now = Clock::now();
     if (last_real != Clock::time_point{}) {
         const double dt = std::chrono::duration<double, std::milli>(start - last_real).count();
@@ -708,6 +778,12 @@ void FrameGenerator::OnRealPresented(Clock::time_point start, bool generated_sho
         }
     }
     last_real = start;
+    // The FPS counter's share of generated frames shown (Lantern a4b92fcc6): made ones that
+    // reached the swapchain (not dropped for a queued real frame, not lost to a swapchain change).
+    if (generated_made) {
+        reached_pct = LanternFrameGenPacing::ShownPercent(reached_pct, generated_reached);
+        BbSettings::Get().frame_gen_reached_pct.store(reached_pct, std::memory_order_relaxed);
+    }
     if (interval_ms > 0.0) {
         BbSettings::Get().frame_gen_game_fps.store(float(1000.0 / interval_ms),
                                                    std::memory_order_relaxed);

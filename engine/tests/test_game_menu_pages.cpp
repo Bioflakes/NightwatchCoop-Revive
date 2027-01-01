@@ -6,6 +6,7 @@
 // cmake --build out/gpu --target game-menu-pages-test && out/gpu/game-menu-pages-test
 #include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -15,11 +16,13 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <vector>
 
 #include "gpu/shim/bbport_game_menu_pages.h"
 #include "gpu/shim/bbport_settings.h"
+#include "gpu/shim/party/online_ask.h"
 #include "gpu/shim/party/party_balance_rules.h"
 #include "gpu/shim/party/party_status.h"
 
@@ -180,13 +183,14 @@ static void EverySettingSaved() {
         "camera_distance_scale", "camera_height_scale", "auto_hide_hud",
         // Picture, upscalers, frame rate, window and the FPS counter: the launcher's Graphics and Display pages and
         // the overlay menu.
-        "upscaler", "preset", "sharpen", "sharpness", "jitter", "object_motion", "reactive", "reactive_scale",
+        "upscaler", "preset", "sharpen", "sharpness", "jitter", "object_motion", "reactive", "particle_mask", "reactive_scale",
         "reactive_threshold", "reactive_max", "fsr4_auto_exposure", "fsr4_invert_jitter", "render_scale", "mip_bias",
         "model_lod", "texture_quality", "graphics_shadow_resolution", "graphics_local_shadow_resolution",
-        "graphics_motion_blur_quality", "live_resolution", "live_fps", "target_fps", "ll_pacing", "reflex", "vrr",
+        "graphics_motion_blur_quality", "live_resolution", "live_fps", "smooth_menus", "target_fps", "ll_pacing", "reflex", "vrr",
         "fullscreen", "widescreen", "pc_menus", "settings_screen", "show_fps", "show_fps_cpu", "show_fps_frame_time",
-        "show_fps_gpu", "show_fps_rate", "show_fps_upscaler", "compile_note",
-        // Controls and language: the launcher's Controls page and its own language.
+        "show_fps_gpu", "show_fps_vram", "show_fps_clock", "show_fps_rate", "show_fps_upscaler", "compile_note",
+        // Controls and language: the launcher's Controls page and its own language. (item_keys_use and menu_key, the
+        // launcher's too, are never written by the game.)
         "pc_controls", "menu_move", "hide_cursor", "menu_language",
         // Gameplay patches and loading: the launcher's Mods & Patches and Engine pages.
         "skip_intro", "debug_camera", "debug_menu", "isz_chalice_fix", "fast_fades", "load_workers",
@@ -815,11 +819,36 @@ static void DumpLabels(const char* path) {
     }
 }
 
+/// A friend row's Invite, a guest's into the host's party too: one press, no "Press again to confirm" (user, 12 Dec).
+static void InviteOnePress() {
+    const auto dir = std::filesystem::temp_directory_path() / "bb-game-menu-pages-test";
+    std::filesystem::create_directories(dir);
+    std::ofstream(dir / "party_friends.json", std::ios::binary)
+        << R"({"friends":[{"id":"0123456789abcdef0123456789abcdef","name":"Ann","state":"online","can_invite":true}]})";
+#ifdef _WIN32
+    _putenv_s("BB_GPU_USER_DIR", dir.string().c_str());
+#else
+    setenv("BB_GPU_USER_DIR", dir.string().c_str(), 1);
+#endif
+    std::this_thread::sleep_for(std::chrono::milliseconds(2100));  // Friends() reads the file every 2 s
+    Advance(1000);
+    const P::Row& row = PageNamed(u"Party: friends").rows.front();
+    assert(std::u16string(P::Text(row.name, false)) == u"Ann");
+    assert(std::u16string(P::Text(row.help, false)) == u"Press: invite to the party");
+    assert(P::Runs(row.field) && !P::Confirmed(row.field));
+    const auto seq = party::online::RequestsSeq();
+    Press(row);
+    assert(party::online::RequestsSeq() == seq + 1);
+    assert(party::online::RequestsJson().find("0123456789abcdef0123456789abcdef") != std::string::npos);
+    assert(std::u16string(P::Text(row.help, false)) == u"Press: invite to the party");
+    std::filesystem::remove_all(dir);
+}
+
 int main(int argc, char** argv) {
     ini = std::filesystem::temp_directory_path() / "bbport-game-menu-pages-test.ini";
     {
         std::ofstream file(ini);
-        file << "# test\nkey.cross=X, Space\nupscaler=fsr3\n";
+        file << "# test\nkey.cross=X, Space\npc_controls=1\nupscaler=fsr3\n";
     }
 #ifdef _WIN32
     _putenv_s("BB_CONFIG", ini.string().c_str());
@@ -855,6 +884,7 @@ int main(int argc, char** argv) {
     assert(ReadIni()["key.cross"] == "X, Space"); // the launcher's keys stay
     Party();
     RulesPages();
+    InviteOnePress();
     std::filesystem::remove(ini);
     std::printf("game menu pages: %zu pages, %d fields, %zu texts: ok\n", P::All().size(), P::FieldCount(),
                 P::TextCount());

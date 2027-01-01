@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <ctime>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -16,11 +17,17 @@
 #include <SDL3/SDL.h>
 #include "bbport_menu_i18n.h"
 #include "bbport_settings.h"
+#include "hdr_live_rules.h"
+#include "input/bindings.h"
+#include "input/menu_key.h"
 #include "bbport_usage.h"
 #include "engine/cheats.h"
 #include "engine/graphics.h"
 #include "engine/texture_quality_rules.h"
 #include "engine/live_clock.h"
+#include "engine/clock_line.h"
+#include "engine/fps_box.h"
+#include "engine/vram_line.h"
 #include "engine/loading.h"
 #include "imgui.h"
 #include "imgui_impl_vulkan.h"
@@ -28,6 +35,7 @@
 #include "video_core/renderer_vulkan/vk_optiscaler.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "map/map_page.h"
+#include "party/game_state.h"
 
 #ifdef _WIN32
 #pragma GCC diagnostic push
@@ -76,8 +84,11 @@ extern "C" const unsigned char bb_font_cjk_end[];
 #endif
 
 extern "C" void runtime_restart(void);
-// The first empty or cut-short game file the game read (runtime_file.c note_damaged), or null.
+// The damaged game file that keeps its load from ending (runtime_file.c), or null; whether that is certain; and the
+// names of the damaged picture files the game goes on without.
 extern "C" const char* runtime_file_damaged(void);
+extern "C" int runtime_file_damaged_certain(void);
+extern "C" const char* runtime_file_skipped(unsigned i);
 
 namespace Vulkan {
 extern std::atomic<u64> g_bb_compile_ns_total;
@@ -91,6 +102,40 @@ namespace {
 std::mutex imgui_mutex;
 bool initialized = false;
 std::atomic<bool> menu_open{false};
+// The menu key (bbport.ini menu_key; Insert when empty, unknown or refused: input/menu_key.h).
+struct MenuKeyNow {
+    bool fresh = false;
+    std::uint32_t saved_serial = 0;
+    std::uint64_t binds_serial = 0;
+    BbMenuKey::Resolved resolved;
+    std::string shown;
+};
+MenuKeyNow menu_key_now;
+
+const MenuKeyNow& CurrentMenuKey() {
+    const std::uint32_t saved = BbSettings::MenuKeySerial();
+    const std::uint64_t binds = host_bindings_serial();
+    MenuKeyNow& now = menu_key_now;
+    if (now.fresh && now.saved_serial == saved && now.binds_serial == binds) return now;
+    now.fresh = true;
+    now.saved_serial = saved;
+    now.binds_serial = binds;
+    now.resolved = BbMenuKey::Resolve(BbSettings::MenuKeyName(), 0);
+    now.shown = BbMenuKey::NameOf(now.resolved.scancode);
+    if (now.shown.empty()) now.shown = BbMenuKey::kDefaultName;
+    return now;
+}
+
+/// A text that names Insert, with the key the player picked instead.
+std::string WithMenuKey(const char* text) {
+    std::string out = text;
+    const MenuKeyNow& key = CurrentMenuKey();
+    if (key.resolved.scancode == BbMenuKey::kInsert) return out;
+    const std::string_view insert = BbMenuKey::kDefaultName;
+    if (const std::size_t at = out.find(insert); at != std::string::npos) out.replace(at, insert.size(), key.shown);
+    return out;
+}
+
 // The map view (ToggleMap): the map over the game, apart from the settings menu. Opened and closed
 // only through SetMapOpen: an opened one recentres in its first frame (map_opened).
 std::atomic<bool> map_open{false}, map_opened{false};
@@ -724,19 +769,25 @@ void PsychoSection(BbSettings::Values& s) {
 void HdrSection() {
     auto& s = BbSettings::Get();
     Section("HDR output", "Вывод HDR");
-    if (const char* label = Item("HDR output (restart required)", "Вывод HDR (после перезапуска)")) {
+    // bbport: live through a swapchain recreate (after Lantern a4b92fcc6, HdrLive); a restart with
+    // DLSS-G's swapchain or Native+'s 16-bit chain (hdr_live_rules.h).
+    const bool hdr_restart =
+        BbHdrLive::NeedsRestart(s.hdr, s.startup_hdr, s.hdr_live_blocked.load(), s.startup_psychov30);
+    if (const char* label = Item("HDR output", "Вывод HDR")) {
         Checkbox(label, s.hdr);
         Hint(BbSettings::MenuText(
             "Shows the game's SDR picture on an HDR display without washed-out colors, with optional "
             "highlight expansion. Windows HDR must be on (Settings > Display > Use HDR). Turning it "
-            "on or off applies after restarting the game.",
+            "on or off applies at once; with DLSS frame generation loaded, or while Native+ runs, it "
+            "applies after restarting the game.",
             "Показывает SDR-картинку игры на HDR-дисплее без блёклых цветов, с необязательным "
             "расширением светлых участков. В Windows должен быть включён HDR (Параметры > Дисплей > "
-            "Использовать HDR). Включение и выключение применяются после перезапуска игры."));
+            "Использовать HDR). Включение и выключение применяются сразу; с загруженной генерацией "
+            "кадров DLSS или пока работает Native+ — после перезапуска игры."));
     }
     const int output = s.hdr_output.load();
     if (output == BbSettings::HdrOutputOff) {
-        if (s.startup_hdr && WholeSection() && Shown("HDR output", "Вывод HDR")) {
+        if (s.hdr && !hdr_restart && WholeSection() && Shown("HDR output", "Вывод HDR")) {
             ImGui::PushTextWrapPos();
             ImGui::TextColored(ImVec4(1.0f, 0.5f, 0.3f, 1.0f), "%s",
                                BbSettings::MenuText(
@@ -1197,10 +1248,10 @@ void EffectsSection() {
             Hint(BbSettings::MenuText(
                 "Free camera: hold Cross and press L3 (keyboard: Space + Z). "
                 "Debug menu: left touchpad / Tab. Requires DbgFont14h.ccm and DbgFont14h.tpf "
-                "in dvdroot_ps4/font from Nexus mod #253. Right touchpad: Backspace.",
+                "in dvdroot_ps4/adhoc/font from Nexus mod #253. Right touchpad: Backspace.",
                 "Свободная камера: удерживайте Cross и нажимайте L3 (клавиатура: Space + Z). "
                 "Debug menu: левый touchpad / Tab. Нужны DbgFont14h.ccm и DbgFont14h.tpf "
-                "в dvdroot_ps4/font из мода Nexus #253. Правый touchpad: Backspace."));
+                "в dvdroot_ps4/adhoc/font из мода Nexus #253. Правый touchpad: Backspace."));
         } else if (std::strcmp(effect.key, "effect_contact_shadows") == 0) {
             Hint(BbSettings::MenuText(
                 "Adds fine shadows where things meet the ground and each other, on top of the sun's shadows. "
@@ -1307,14 +1358,22 @@ void UpscalerSection() {
                 "когда отбросить прошлые кадры. Меняются сразу, без перезапуска."));
         }
     }
-    const char* frame_gens[] = {BbSettings::MenuText("Off", "Выкл"), "FSR 3.1", "DLSS (NVIDIA)"};
+    // One FSR entry: the engine takes AMD's SDK for it where that gives FSR 4 frame generation. The SDK on any
+    // GPU (frame_gen = fsr in bbport.ini) is listed only while it is the setting.
+    const char* frame_gens[] = {BbSettings::MenuText("Off", "Выкл"), "FSR", "DLSS (NVIDIA)",
+                                BbSettings::MenuText("FSR, AMD's SDK (set in bbport.ini)",
+                                                     "FSR, SDK от AMD (задано в bbport.ini)")};
     static_assert(std::size(frame_gens) == BbSettings::FrameGenCount);
     const int frame_gen = std::clamp(s.frame_gen.load(), 0, BbSettings::FrameGenCount - 1);
     const bool dlss_loaded = s.streamline_loaded.load();
     const bool dlss_fg = s.dlss_fg_supported.load();
+    const bool fsr_running = s.fsr_fg_running.load();
     if (const char* label = Item("Frame generation", "Генерация кадров")) {
         if (ImGui::BeginCombo(label, frame_gens[frame_gen])) {
             for (int i = 0; i < BbSettings::FrameGenCount; ++i) {
+                if (i == BbSettings::FrameGenFsr && i != frame_gen) {
+                    continue;
+                }
                 const bool unavailable = i == BbSettings::FrameGenDlss && dlss_loaded && !dlss_fg;
                 ImGui::BeginDisabled(unavailable);
                 if (ImGui::Selectable(frame_gens[i], i == frame_gen)) {
@@ -1325,9 +1384,23 @@ void UpscalerSection() {
                     ImGui::SameLine();
                     ImGui::TextDisabled("%s", BbSettings::MenuText("— not supported by this GPU",
                                                                    "— не поддерживается видеокартой"));
+                } else if (i != frame_gen &&
+                           BbSettings::FrameGenNeedsRestart(i, s.startup_frame_gen, fsr_running)) {
+                    ImGui::SameLine();
+                    ImGui::TextDisabled("%s", BbSettings::MenuText("— applies after a restart",
+                                                                   "— после перезапуска игры"));
                 }
             }
             ImGui::EndCombo();
+        }
+        if (fsr_running && frame_gen != s.startup_frame_gen) {
+            ImGui::PushTextWrapPos();
+            ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "%s",
+                               BbSettings::MenuText("AMD FSR Frame Generation stays on until the game restarts; "
+                                                    "this choice applies at the next start.",
+                                                    "AMD FSR Frame Generation работает до перезапуска игры; "
+                                                    "этот выбор применится при следующем запуске."));
+            ImGui::PopTextWrapPos();
         }
         if (frame_gen == BbSettings::FrameGenDlss) {
             Hint(BbSettings::MenuText(
@@ -1339,12 +1412,51 @@ void UpscalerSection() {
                 "интерфейса игры, подачу ведёт драйвер, с NVIDIA Reflex. RTX 40 (один кадр) или RTX 50 "
                 "(до пяти); должно быть включено аппаратное планирование GPU. Загружается, если игра "
                 "запущена с этим выбором. Не работает в меню, роликах и с HDR."));
+        } else if (frame_gen == BbSettings::FrameGenFsr) {
+            Hint(BbSettings::MenuText(
+                "AMD FSR Frame Generation from the AMD FSR SDK: AMD's swapchain shows a generated frame "
+                "between the game's own and paces them. FSR 4 (ML) frame generation on RX 9000 with "
+                "Windows 11, FSR 3.1 frame generation on other GPUs. Loaded when the game starts: chosen "
+                "here, it applies after a restart. Off in menus, movies, loading screens and with HDR output.",
+                "AMD FSR Frame Generation из AMD FSR SDK: цепочка показа AMD выводит сгенерированный кадр "
+                "между кадрами игры и сама задаёт темп. FSR 4 (ML) на RX 9000 с Windows 11, FSR 3.1 на "
+                "других видеокартах. Загружается при запуске игры: выбранная здесь, применится после "
+                "перезапуска. Не работает в меню, роликах, на загрузках и с HDR."));
+            ImGui::PushTextWrapPos();
+            if (!fsr_running && s.startup_frame_gen != BbSettings::FrameGenFsr) {
+                ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "%s",
+                                   BbSettings::MenuText("Applies after restarting the game; until then the built-in "
+                                                        "FSR 3.1 frame generation runs.",
+                                                        "Применится после перезапуска игры; до этого работает "
+                                                        "встроенная генерация кадров FSR 3.1."));
+            } else if (!fsr_running) {
+                const char* problem = s.fsr_fg_problem.load();
+                ImGui::TextColored(ImVec4(1.0f, 0.5f, 0.3f, 1.0f),
+                                   BbSettings::MenuText("AMD FSR Frame Generation unavailable, built-in FSR 3.1 instead: %s",
+                                                        "AMD FSR Frame Generation недоступна, вместо неё встроенная FSR 3.1: %s"),
+                                   problem ? BbSettings::MenuText(problem)
+                                           : BbSettings::MenuText("restart the game to load it",
+                                                                  "перезапустите игру, чтобы загрузить её"));
+            } else if (const char* version = s.fsr_fg_version.load()) {
+                ImGui::TextDisabled("%s", version);
+            }
+            ImGui::PopTextWrapPos();
         } else {
             Hint(BbSettings::MenuText(
                 "Shows an extra frame between the game's own (2x smoother motion). Adds a little input "
                 "lag. Needs an upscaler; off in menus, movies and with HDR output.",
                 "Показывает дополнительный кадр между кадрами игры (движение в 2 раза плавнее). Немного "
                 "увеличивает задержку ввода. Нужен апскейлер; не работает в меню, роликах и с HDR."));
+            if (frame_gen == BbSettings::FrameGenFsr3) {
+                Hint(BbSettings::MenuText(
+                    "FSR 3.1 frame generation on any GPU. A Radeon RX 9000 on Windows 11 gets AMD's FSR 4 "
+                    "frame generation instead when the game starts with FSR selected.",
+                    "Генерация кадров FSR 3.1 на любой видеокарте. На Radeon RX 9000 с Windows 11 вместо неё "
+                    "работает генерация кадров FSR 4 от AMD, если игра запущена с выбранным FSR."));
+                if (const char* version = fsr_running ? s.fsr_fg_version.load() : nullptr) {
+                    ImGui::TextDisabled("%s", version);
+                }
+            }
         }
         if (frame_gen == BbSettings::FrameGenDlss) {
             ImGui::PushTextWrapPos();
@@ -1694,7 +1806,15 @@ void MaskSection() {
     const bool taa = s.upscaler == BbSettings::UpscalerTaa;
     ImGui::BeginDisabled(!upscaler_on);
     Section("Reactive mask");
-    ImGui::BeginDisabled(taa);
+    if (const char* label = Item("Keep small particles", "Сохранять мелкие частицы")) {
+        bool keep = s.ParticleMaskOn();
+        const bool changed = ImGui::Checkbox(label, &keep);
+        Store(s.particle_mask, keep ? 1 : 0, changed);
+        Hint(BbSettings::MenuText(
+            "Snow, ash and sparks the upscaler averages away are put back from the current frame.",
+            "Снег, пепел и искры, которые апскейлер усредняет, возвращаются из текущего кадра."));
+    }
+    ImGui::BeginDisabled(taa && !s.ParticleMaskOn()); // "Show mask" shows the particles' too
     if (const char* label = Item("Enable mask")) {
         Checkbox(label, s.reactive);
         Hint(BbSettings::MenuText(
@@ -1716,7 +1836,7 @@ void MaskSection() {
         ImGui::TextDisabled("%s", use);
         ImGui::PopTextWrapPos();
     }
-    ImGui::BeginDisabled(!s.reactive);
+    ImGui::BeginDisabled(!s.reactive && !s.ParticleMaskOn());
     if (const char* label = Item("Scale")) {
         Slider(label, s.reactive_scale, 0.0f, 4.0f);
     }
@@ -2106,6 +2226,14 @@ void FpsSection() {
             "Ткань, анимация и платформы следуют реальному времени кадра. Вкл. по умолчанию; при 30 FPS не "
             "используется."));
     }
+    if (const char* label = Item("Smooth menus and titles (after a restart)", "Плавные меню и титры (после перезапуска)")) {
+        Checkbox(label, s.smooth_menus);
+        Hint(BbSettings::MenuText(
+            "The game's menus, area titles and boss banners move at your frame rate instead of 30 steps a second. "
+            "Their motion shows up to 1/30 s later. Off by default; does nothing at 30 FPS.",
+            "Меню, названия областей и надписи о победе движутся с вашей частотой кадров, а не 30 шагами в секунду. "
+            "Их движение видно до 1/30 с позже. Выкл. по умолчанию; при 30 FPS ничего не меняет."));
+    }
     if (BbEngine::LiveClock::Active() || Searching()) {
         if (const char* label = Item("Target frame rate", "Целевой FPS")) {
             static constexpr int targets[] = {30, 60, 90, 120, 144, 0}; // 0: uncapped (the clock's 240 ceiling)
@@ -2155,6 +2283,19 @@ void FpsSection() {
     }
     if (const char* label = Item("GPU usage", "Загрузка ГП")) {
         Checkbox(label, s.show_fps_gpu);
+    }
+    if (const char* label = Item("Video memory", "Видеопамять")) {
+        Checkbox(label, s.show_fps_vram);
+        Hint(BbSettings::MenuText(
+            "A line under the counter, read once a second: VRAM is the video memory the driver counts for "
+            "the game, the part in brackets the texture cache that is freed when memory runs short, and "
+            "Shared the system memory the graphics card uses, as Task Manager's dedicated and shared columns.",
+            "Строка под счётчиком, раз в секунду: VRAM — видеопамять, которую драйвер считает за игрой, в "
+            "скобках — часть кэша текстур, освобождаемая при нехватке памяти, Shared — системная память, "
+            "которую использует видеокарта, как выделенная и общая память в диспетчере задач."));
+    }
+    if (const char* label = Item("Clock", "Часы")) {
+        Checkbox(label, s.show_fps_clock);
     }
     if (const char* label = Item("Position", "Положение")) {
         const char* positions[] = {BbSettings::MenuText("Top right", "Сверху справа"),
@@ -2290,9 +2431,15 @@ void Menu() {
     ImGui::SetNextWindowSize(ImVec2(640.0f * base_scale, std::min(max_height, 820.0f * base_scale)),
                              ImGuiCond_Appearing);
     bool keep_open = true;
+    const char* title = BbSettings::MenuText("Bloodborne - Graphics  (Insert / L3+R3)###bbport_settings",
+                                             "Bloodborne — настройки  (Insert / L3+R3)###bbport_settings");
+    std::string keyed_title;
+    if (CurrentMenuKey().resolved.scancode != BbMenuKey::kInsert) {
+        keyed_title = WithMenuKey(title);
+        title = keyed_title.c_str();
+    }
     if (!ImGui::Begin(
-            BbSettings::MenuText("Bloodborne - Graphics  (Insert / L3+R3)###bbport_settings",
-                                 "Bloodborne — настройки  (Insert / L3+R3)###bbport_settings"),
+            title,
             &keep_open, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
         ImGui::End();
         return;
@@ -2385,7 +2532,8 @@ void Menu() {
         (s.graphics_smooth_normals != s.startup_smooth_normals &&
          (s.effects[BbSettings::EffectGtao] || s.startup_effects[BbSettings::EffectGtao] ||
           s.effects[BbSettings::EffectGi] || s.startup_effects[BbSettings::EffectGi])) ||
-        s.live_resolution != s.startup_live_resolution || s.hdr != s.startup_hdr ||
+        s.live_resolution != s.startup_live_resolution ||
+        BbHdrLive::NeedsRestart(s.hdr, s.startup_hdr, s.hdr_live_blocked.load(), s.startup_psychov30) ||
         ((s.hdr_mode == BbSettings::HdrModePsychoV30) != s.startup_psychov30) ||
         BbSettings::ResolutionNeedsRestart();
     for (int e = 0; e < BbSettings::EffectCount; ++e) {
@@ -2497,10 +2645,38 @@ void MapNote(const char* text) {
 
 // A damaged game copy (runtime_file.c note_damaged, clinic NW-9c4f91d): the game keeps reopening an empty or
 // cut-short file behind a loading screen that never ends, so while that screen is up the note names the file and
-// what to do. Upper middle, above the loading screen's own text.
+// what to do. Upper middle, above the loading screen's own text. A file known to hold its load for ever (the game cannot
+// safely go on without it) is named wherever the game stands: it may be the world around the player that waits.
 const char* DamagedFileShown() {
     const char* damaged = runtime_file_damaged();
-    return damaged && BbEngine::Loading::ScreenUp() ? damaged : nullptr;
+    return damaged && (runtime_file_damaged_certain() || BbEngine::Loading::ScreenUp()) ? damaged : nullptr;
+}
+
+// A damaged picture file the game goes on without: one short line per file and session, top centre like the map's note, never
+// over a loading screen or a cutscene (one it was cut off by shows it again in full). The first four; the log has them all.
+const char* SkippedFileText() {
+    constexpr unsigned kMostShown = 4;
+    constexpr auto kShownFor = std::chrono::seconds(8);
+    static unsigned next = 0;
+    static std::string text;
+    static std::chrono::steady_clock::time_point until{};
+    const char* name = next < kMostShown ? runtime_file_skipped(next) : nullptr;
+    if (text.empty() && !name) return nullptr;
+    const auto now = std::chrono::steady_clock::now();
+    if (BbEngine::Loading::ScreenUp() || coop::CutscenePlaying() || BbMapPage::NoteText()) {
+        until = now + kShownFor;
+        return nullptr;
+    }
+    if (!text.empty() && now < until) return text.c_str();
+    text.clear();
+    if (!name) return nullptr;
+    ++next;
+    text = BbSettings::MenuText("A game file is damaged: %s. Repair or copy the game again.",
+                                "Файл игры повреждён: %s. Исправьте или скопируйте игру заново.");
+    if (const auto at = text.find("%s"); at != std::string::npos) text.replace(at, 2, name);
+    until = now + kShownFor;
+    std::printf("Overlay: the damaged file note is up (%s)\n", name);
+    return text.c_str();
 }
 
 void DamagedFileNote(const char* guest) {
@@ -2559,18 +2735,30 @@ void CompileNote() {
 
 void FpsCounter() {
     const auto& s = BbSettings::Get();
-    char text[128];
+    char text[160 + BbEngine::ClockLine::kTextSize + BbEngine::VramLine::kTextSize + 8];
     int n = 0;
+    // DLSS's and AMD's swapchains show their generated frames themselves, past this overlay, which then is
+    // drawn once a game frame: the rate on screen is the one they report (frame_gen_shown_fps; 0 with the
+    // built-in FSR 3.1 frame generation, whose every shown frame comes through Render).
+    const float drawn = frame_ms_avg > 0.0f ? 1000.0f / frame_ms_avg : 0.0f;
+    const float reported = s.frame_gen_active ? s.frame_gen_shown_fps.load() : 0.0f;
+    const float fps = reported > 0.0f ? reported : drawn;
     if (s.show_fps_rate) {
-        n += std::snprintf(text + n, sizeof(text) - n, "%.0f FPS",
-                           frame_ms_avg > 0.0f ? 1000.0f / frame_ms_avg : 0.0f);
+        n += std::snprintf(text + n, sizeof(text) - n, "%.0f FPS", fps);
         if (s.frame_gen_active) {
-            n += std::snprintf(text + n, sizeof(text) - n, " (game %.0f, frame gen 2x)",
-                               s.frame_gen_game_fps.load());
+            const float game = s.frame_gen_game_fps.load();
+            n += std::snprintf(text + n, sizeof(text) - n, " (game %.0f, frame gen %.0fx", game,
+                               game > 0.0f ? fps / game : 2.0f);
+            // Built-in FSR 3.1 (Lantern a4b92fcc6): the share of generated frames that were shown.
+            const float reached = s.frame_gen_reached_pct.load();
+            if (BbSettings::BuiltInFsr3FrameGen(s) && reached >= 0.0f) {
+                n += std::snprintf(text + n, sizeof(text) - n, ", %.0f%% generated shown", reached);
+            }
+            n += std::snprintf(text + n, sizeof(text) - n, ")");
         }
     }
     if (s.show_fps_frame_time) {
-        n += std::snprintf(text + n, sizeof(text) - n, "%s%.1f ms", n ? "  " : "", frame_ms_avg);
+        n += std::snprintf(text + n, sizeof(text) - n, "%s%.1f ms", n ? "  " : "", fps > 0.0f ? 1000.0f / fps : 0.0f);
     }
     if (s.show_fps_upscaler) {
         n += std::snprintf(text + n, sizeof(text) - n, "%s%s", n ? "  " : "",
@@ -2584,6 +2772,40 @@ void FpsCounter() {
         if (s.show_fps_gpu && use.gpu >= 0.0f) {
             n += std::snprintf(text + n, sizeof(text) - n, "%sGPU %.0f%%", n ? "  " : "", use.gpu);
         }
+    }
+    static char clock_line[BbEngine::ClockLine::kTextSize] = "";
+    static BbEngine::VramLine::Clock clock_reading;
+    if (s.show_fps_clock) {
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (BbEngine::VramLine::Due(clock_reading, std::int64_t(ms))) {
+            BbEngine::ClockLine::FormatNow(clock_line, sizeof(clock_line), std::time(nullptr));
+        }
+        if (clock_line[0] && n < int(sizeof(text))) {
+            n += std::snprintf(text + n, sizeof(text) - n, "%s%s", n ? "  " : "", clock_line);
+        }
+    } else {
+        clock_reading = {};
+        clock_line[0] = '\0';
+    }
+    static char vram_line[BbEngine::VramLine::kTextSize] = "";
+    static BbEngine::VramLine::Clock vram_clock;
+    if (s.show_fps_vram) {
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (BbEngine::VramLine::Due(vram_clock, std::int64_t(ms))) {
+            u64 vram = 0, cache = 0, shared = 0;
+            vram_line[0] = '\0';
+            if (Vulkan::VideoMemoryGlance(vram, cache, shared)) {
+                BbEngine::VramLine::Format(vram_line, sizeof(vram_line), vram, cache, shared);
+            }
+        }
+        if (vram_line[0] && n < int(sizeof(text))) {
+            n += std::snprintf(text + n, sizeof(text) - n, "%s%s", n ? "\n" : "", vram_line);
+        }
+    } else {
+        vram_clock = {};
+        vram_line[0] = '\0';
     }
     if (n == 0) {
         return;
@@ -2605,19 +2827,25 @@ void FpsCounter() {
                     : right ? viewport->WorkPos.x + viewport->WorkSize.x - pad
                             : viewport->WorkPos.x + pad;
     const float y = bottom ? viewport->WorkPos.y + viewport->WorkSize.y - pad : viewport->WorkPos.y + pad;
-    ImGui::SetNextWindowPos(ImVec2(x, y), ImGuiCond_Always,
-                            ImVec2(centre ? 0.5f : right ? 1.0f : 0.0f, bottom ? 1.0f : 0.0f));
-    static float min_width = 0.0f;
-    static size_t min_width_key = 0;
-    const size_t width_key = size_t(s.show_fps_rate) | size_t(s.show_fps_frame_time) << 1 |
-                             size_t(s.show_fps_upscaler) << 2 | size_t(s.show_fps_cpu) << 3 |
-                             size_t(s.show_fps_gpu) << 4 | size_t(s.frame_gen_active) << 5 |
-                             size_t(s.upscaler) << 6 | size_t(s.fps_scale * 100.0f) << 12;
-    if (width_key != min_width_key) {
-        min_width = 0.0f;
-        min_width_key = width_key;
+    const float pivot = centre ? 0.5f : right ? 1.0f : 0.0f;
+    // The box fits its text: it grows at once and shrinks after two seconds of shorter text (fps_box.h).
+    static ImFont* text_font = nullptr;
+    static float text_size = 0.0f;
+    static float text_scale = 1.0f;
+    static BbEngine::FpsBox::Fit fit;
+    const float scale = std::clamp(s.fps_scale.load(), 0.75f, 2.0f);
+    if (text_font && text_size > 0.0f) {
+        const float size = text_size * scale / text_scale;
+        const float text_width = text_font->CalcTextSizeA(size, FLT_MAX, 0.0f, shown).x;
+        const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+        const float width = BbEngine::FpsBox::Width(fit, size_t(size * 64.0f), std::strlen(shown), text_width,
+                                                    ImGui::GetStyle().WindowPadding.x, std::int64_t(now_ms));
+        ImGui::SetNextWindowPos(ImVec2(BbEngine::FpsBox::Left(x, width, pivot), y), ImGuiCond_Always,
+                                ImVec2(0.0f, bottom ? 1.0f : 0.0f));
+        ImGui::SetNextWindowSizeConstraints(ImVec2(width, 0.0f), ImVec2(width, FLT_MAX));
+    } else {
+        ImGui::SetNextWindowPos(ImVec2(x, y), ImGuiCond_Always, ImVec2(pivot, bottom ? 1.0f : 0.0f));
     }
-    ImGui::SetNextWindowSizeConstraints(ImVec2(min_width, 0.0f), ImVec2(FLT_MAX, FLT_MAX));
     const auto colour = [](unsigned rgb, float alpha) {
         return ImVec4(float((rgb >> 16) & 0xFF) / 255.0f, float((rgb >> 8) & 0xFF) / 255.0f,
                       float(rgb & 0xFF) / 255.0f, alpha);
@@ -2629,9 +2857,11 @@ void FpsCounter() {
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
                      ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
                      ImGuiWindowFlags_NoFocusOnAppearing);
-    ImGui::SetWindowFontScale(std::clamp(s.fps_scale.load(), 0.75f, 2.0f));
+    ImGui::SetWindowFontScale(scale);
+    text_font = ImGui::GetFont();
+    text_size = ImGui::GetFontSize();
+    text_scale = scale;
     ImGui::TextUnformatted(shown);
-    min_width = std::max(min_width, ImGui::GetWindowWidth());
     fps_box_min = ImGui::GetWindowPos();
     fps_box_max = ImVec2(fps_box_min.x + ImGui::GetWindowWidth(), fps_box_min.y + ImGui::GetWindowHeight());
     ImGui::End();
@@ -2801,9 +3031,11 @@ void Init(const Vulkan::Instance& instance, vk::Format format, u32 image_count) 
     }
     initialized = true;
     BbMapPage::Init(info.Device, info.PhysicalDevice, color_format);  // off without BB_MAP_DIR
-    std::printf("Overlay: menu ready (%s)\n", MenuKeys() == OverlayKeys::Both     ? "Insert or L3+R3"
-                                             : MenuKeys() == OverlayKeys::Insert ? "Insert; L3+R3 off"
-                                                                                 : "shortcuts off");
+    const std::string key = CurrentMenuKey().shown;
+    std::printf("Overlay: menu ready (%s)\n",
+                MenuKeys() == OverlayKeys::Both     ? (key + " or L3+R3").c_str()
+                : MenuKeys() == OverlayKeys::Insert ? (key + "; L3+R3 off").c_str()
+                                                    : "shortcuts off");
 }
 
 void UpdateTextInput(SDL_Window* window) {
@@ -2850,10 +3082,13 @@ bool HandleEvent(const SDL_Event& event) {
             compare = (compare.load() + 1) % BbSettings::Values::HdrCompareCount;
             return true;
         }
+        const bool menu_key_down =
+            BbMenuKey::TogglesMenu(CurrentMenuKey().resolved.scancode, int(event.key.scancode),
+                                   event.key.key == SDLK_INSERT, is_open, io.WantTextInput);
         if (down && !event.key.repeat &&
-            ((event.key.key == SDLK_INSERT && (is_open || MenuKeys() != OverlayKeys::Off)) ||
+            ((menu_key_down && (is_open || MenuKeys() != OverlayKeys::Off)) ||
              (is_open && event.key.key == SDLK_ESCAPE && !io.WantTextInput))) {
-            SetOpen(event.key.key == SDLK_INSERT ? !is_open : false);
+            SetOpen(menu_key_down ? !is_open : false);
             return true;
         }
         if (!is_open && !map_shown) {
@@ -2977,7 +3212,7 @@ bool Visible() {
     // the game runs turn the map on, no restart.
     BbMapPage::Poll();
     return initialized && (menu_open || map_open || prompt_active || BbSettings::Get().show_fps || CompileNoteActive() ||
-                           BbMapPage::NoteText() || DamagedFileShown() ||
+                           BbMapPage::NoteText() || DamagedFileShown() || SkippedFileText() ||
                            SeamlessOverlay::Visible());
 }
 
@@ -3037,6 +3272,9 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent) {
     }
     if (const char* note = BbMapPage::NoteText(); note && !menu_open && !map_open) {
         MapNote(note);
+    }
+    if (const char* skipped = SkippedFileText(); skipped && !menu_open && !map_open) {
+        MapNote(skipped);
     }
     if (prompt_active && !menu_open) {
         TextPrompt();

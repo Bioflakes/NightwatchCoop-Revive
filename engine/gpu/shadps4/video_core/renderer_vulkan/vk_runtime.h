@@ -4,10 +4,12 @@
 #pragma once
 
 #include <optional>
+#include <vector>
 #include "common/types.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/renderer_vulkan/vk_barrier_tracker.h"
 #include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
+#include "video_core/renderer_vulkan/written_ranges.h"
 #include "video_core/texture_cache/image.h"
 #include "video_core/texture_cache/types.h"
 
@@ -75,6 +77,17 @@ public:
     };
     void UploadImage(VideoCore::Image* dst, const VideoCore::Buffer* src,
                      std::span<const vk::BufferImageCopy> upload_copies);
+    /// bbport BB_FRONT_UPLOADS (after Supermedo 4c59e6304): the first upload of a texture never
+    /// used before, in the command buffer ahead of the submission's (Scheduler::RecordFrontCopy;
+    /// which ones: front_upload_rule.h). No render pass ends here.
+    void UploadImageFront(VideoCore::Image* dst, const VideoCore::Buffer* src,
+                          std::span<const vk::BufferImageCopy> upload_copies);
+    /// bbport BB_FRONT_UPLOADS: whether a command recorded in the current submission writes the
+    /// range (AccessBuffer with a write access; tracked only while front uploads are on). A front
+    /// upload reads its source before those commands run.
+    [[nodiscard]] bool WrittenThisSubmission(const VideoCore::Buffer* handle, u64 offset, u64 size);
+    /// BB_FRONT_VERIFY=1: whether the checks run (Transit, SetBackingSamples, RefreshImage).
+    [[nodiscard]] static bool FrontVerify();
     void DownloadImage(VideoCore::Image* src, const VideoCore::Buffer* dst,
                        std::span<const vk::BufferImageCopy> download_copies);
 
@@ -93,6 +106,8 @@ public:
                       const VideoCore::SubresourceRange& dst_range);
     void ClearImage(VideoCore::Image* dst, const VideoCore::SubresourceRange& range,
                     const vk::ClearValue& clear_value);
+    /// bbport BB_CSM_RATE: clears `area` of a one-layer depth image to `depth`, the rest kept.
+    void ClearDepthRect(VideoCore::Image* dst, vk::ImageView view, const vk::Rect2D& area, float depth);
 
     void SetBackingSamples(VideoCore::Image* image, u32 num_samples, bool copy_backing = true);
 
@@ -163,6 +178,15 @@ private:
         u32 flushes = 0;       ///< barriers before it was seen (a binding never accessed ends it)
     };
     std::optional<AliasedAccess> aliased;
+    /// bbport BB_FRONT_UPLOADS: buffer ranges written by commands recorded in the open
+    /// submission (WrittenThisSubmission; written_ranges.h).
+    bool track_written = false; ///< Scheduler::FrontUploads()
+    WrittenRanges written_ranges;
+    /// BB_FRONT_VERIFY=1: images uploaded ahead in the submission of front_tick, by image uid,
+    /// until their first Transit.
+    void FrontVerifyTransit(VideoCore::Image& image);
+    u64 front_tick = 0;
+    std::vector<u64> front_images;
 };
 
 } // namespace Vulkan

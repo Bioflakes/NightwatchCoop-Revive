@@ -22,9 +22,11 @@
 #include "nr_outage.h"
 #include "nr_rxgap.h"
 #include "party_nw_direct_rules.h"
+#include "party_port_rules.h"
 #include "party_route.h"
 #include "party_srelay.h"  // Nightwatch: the relay of last resort
 #include "party_udp.h"
+#include "peer_ping.h"
 #include "party_game_admit.h"
 #include "party_ipv6_pick.h"
 #include "party_ipv6_send.h"
@@ -980,6 +982,28 @@ int poll2(sockfd_t fd, sockfd_t fd6, int ms, bool* r4, bool* r6) {
     return r;
 }
 
+// Use the game's selected route in each direction, including the host's guest relay.
+// A distinct packet type keeps relay replies out of PeerPaths' direct-path evidence.
+void send_peer_ping(P2pPort& port, sockaddr_in to, std::uint32_t id, bool reply) {
+    std::uint8_t pkt[kRelayHeader + 10]{};
+    auto* body = pkt + kRelayHeader;
+    std::memcpy(body, "\xfeping", 5);
+    body[5] = reply;
+    std::memcpy(body + 6, &id, sizeof(id));
+    std::uint16_t relay = 0;
+    if (paths().relayed(to.sin_addr.s_addr, to.sin_port, &relay)) {
+        std::uint32_t server = 0, addr = 0;
+        std::uint16_t stun = 0;
+        if (!g_relay.get(&server, nullptr) || !g_relay.frame_for(server, bswap16(relay), pkt, &addr, &stun)) return;
+        to.sin_addr.s_addr = addr;
+        to.sin_port = stun;
+        port_send(port, pkt, sizeof(pkt), &to);
+    } else {
+        alias_out(to);
+        port_send(port, body, 10, &to);
+    }
+}
+
 void p2p_reader(std::shared_ptr<P2pPort> port) {
     std::uint8_t buf[udp::kMaxDatagram + kRelayHeader];
     std::atomic<int> logs{0};
@@ -1017,6 +1041,8 @@ void p2p_reader(std::shared_ptr<P2pPort> port) {
                     t.sin_family = AF_INET;
                     t.sin_addr.s_addr = a;
                     t.sin_port = p;
+                    if (auto id = peer_ping().start(source_key(a, p), last_tick))
+                        send_peer_ping(*port, t, id, false);
                     alias_out(t);
                     raw_sendto(port->fd, udp::kProbe, sizeof(udp::kProbe), &t);
                 }
@@ -1181,6 +1207,25 @@ void p2p_reader(std::shared_ptr<P2pPort> port) {
                         h = g_nwd_ack;
                     }
                     if (h) h(ntg, nsq);
+                }
+                continue;
+            }
+            if (n == 10 && std::memcmp(buf, "\xfeping", 5) == 0) {
+                std::uint32_t a = sa.sin_addr.s_addr, id = 0;
+                std::uint16_t p = sa.sin_port;
+                aliases().incoming(&a, &p);
+                const auto key = source_key(a, p);
+                std::memcpy(&id, buf + 6, sizeof(id));
+                if (!buf[5] && id && peer_ping().known(key)) {
+                    sockaddr_in to = sa;
+                    to.sin_addr.s_addr = a;
+                    to.sin_port = p;
+                    send_peer_ping(*port, to, id, true);
+                } else if (buf[5] == 1) {
+                    const auto ms = peer_ping().finish(key, id, Clock::now());
+                    const char* trace = std::getenv("BB_PEER_PING_LOG");
+                    if (ms && trace && *trace == '1')
+                        log("guest peer round trip: %u ms", ms);
                 }
                 continue;
             }
@@ -1447,10 +1492,11 @@ std::shared_ptr<P2pPort> p2p_port_open(std::uint16_t want) {
     // The port is this instance's alone. With SO_REUSEADDR a second instance on the machine
     // bound it too and the kernel handed it our peers' datagrams (bbhost, 2026-10-06);
     // Windows also lets a later SO_REUSEADDR socket take a port unless the first is
-    // exclusive. When another program has it, the next free port is ours.
+    // exclusive. When another program has it, the next free port is ours (never the discovery
+    // port: party_port_rules.h).
     constexpr int kTries = 16;
-    for (int i = 0; i < kTries; ++i) {
-        const auto at = static_cast<std::uint16_t>(want + i);
+    std::uint16_t at = want;
+    for (int i = 0; i < kTries && at; ++i, at = next_party_port(at)) {
         port->fd = sock_new(SOCK_DGRAM);
         if (!sock_ok(port->fd)) return nullptr;
 #if defined(_WIN32)
@@ -3270,6 +3316,7 @@ void add_peer(const char* label, std::uint32_t addr, std::uint16_t port_host, st
     if (self_check && relay_port && relay_port == own) return;  // ourselves
     if (relay_port) g_relay.add_relay_port(relay_port);
     paths().add(addr, bswap16(port_host), relay_port, Clock::now());
+    peer_ping().bind(source_key(addr, bswap16(port_host)), label);
     if (label && *label) {
         std::lock_guard<std::mutex> lk(g_peer_label_mu);
         if (g_peer_labels.size() < 64 || g_peer_labels.count(source_key(addr, bswap16(port_host))))

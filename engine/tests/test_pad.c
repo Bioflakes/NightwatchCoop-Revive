@@ -40,6 +40,8 @@ int bbgpu_pc_input(BbPcPad* p,const bool* keys,int n,int gamepad) {
     (void)p;(void)keys;(void)n;(void)gamepad;return 0;
 }
 void bbgpu_screen_input(BbPcPad* p) { (void)p; }
+static uint32_t item_square;
+uint32_t bbgpu_item_keys_buttons(uint32_t buttons) { return buttons|item_square; }
 int bbgpu_menu_buttons(uint32_t* confirm,uint32_t* back) { *confirm=BTN_CROSS; *back=BTN_CIRCLE; return menu; }
 // Co-op ping / gather (the party's, bbgpu): no party in this test.
 int bbgpu_ping_combo_enabled(void) { return 0; }
@@ -80,7 +82,9 @@ int main(void) {
     for (size_t i=0;i<sizeof launcher_buttons/sizeof *launcher_buttons;++i)
         assert(pad_button_from_name(launcher_buttons[i])>=0);
     static const char *const launcher_inputs[]={"cross","circle","square","triangle","l1","r1","l2","r2","l3","r3",
-        "options","touchpad","touchpad_right","up","down","left","right","ping","gather","menu_confirm","menu_back","map"};
+        "options","touchpad","touchpad_right","up","down","left","right","ping","gather","menu_confirm","menu_back","map","dodge","backstep","sprint",
+        "quick_item_1","quick_item_2","quick_item_3","quick_item_4","quick_item_5","quick_item_6","personal_effect_1",
+        "personal_effect_2","personal_effect_3","personal_effect_4","personal_effect_5","personal_effect_6"};
     for (size_t i=0;i<sizeof launcher_inputs/sizeof *launcher_inputs;++i) {
         int found=-1;
         for (int k=0;k<IN_COUNT;++k) if (!strcmp(launcher_inputs[i],input_names[k])) found=k;
@@ -90,7 +94,8 @@ int main(void) {
     char config[512];
     temp_file(config,sizeof config,"pad-config",
               "upscaler=fsr3\npad.cross=b\npad.circle=a\npad.r2=rightshoulder\n"
-              "pad.r1=righttrigger\nkey.cross=X, Space\npad.bogus=a\npad.menu_back=b\n");
+              "pad.r1=righttrigger\nkey.cross=X, Space\npad.bogus=a\npad.menu_back=b\npad.dodge=paddle2\n"
+              "pad.sprint=paddle3\nkey.dodge=N\npad.quick_item_2=paddle1\npad.personal_effect_6=paddle4\n");
     setenv("BB_CONFIG",config,1);
     setenv("SDL_VIDEODRIVER","dummy",1);
     SDL_SetHint(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT,"0x1d50/0x6189");
@@ -223,6 +228,62 @@ int main(void) {
     SDL_UpdateGamepads();
     assert(pad_read_state(1,&data)==0 && data.buttons==0 && map_toggles==2);
     map_on=0;
+    /* The overlay closing with a button held (a toggled sprint): that button stays from the game until let go of
+     * or for OVERLAY_HOLD_MAX_US; a new press reaches the game at once (overlay_hold.h, Lantern a4b92fcc6). */
+    assert(SDL_SetJoystickVirtualButton(joystick,SDL_GAMEPAD_BUTTON_EAST,true));
+    SDL_UpdateJoysticks();
+    SDL_UpdateGamepads();
+    assert(pad_read_state(1,&data)==0 && data.buttons);
+    const uint32_t through_menu=data.buttons;
+    capture=1;
+    assert(pad_read_state(1,&data)==0 && data.buttons==0);
+    capture=0;
+    assert(pad_read_state(1,&data)==0 && data.buttons==0);
+    assert(SDL_SetJoystickVirtualButton(joystick,SDL_GAMEPAD_BUTTON_NORTH,true));
+    SDL_UpdateJoysticks();
+    SDL_UpdateGamepads();
+    assert(pad_read_state(1,&data)==0 && data.buttons && !(data.buttons & through_menu));
+    const uint32_t fresh_press=data.buttons;
+    usleep(OVERLAY_HOLD_MAX_US+20000);
+    assert(pad_read_state(1,&data)==0 && data.buttons==(through_menu|fresh_press));
+    assert(SDL_SetJoystickVirtualButton(joystick,SDL_GAMEPAD_BUTTON_EAST,false));
+    assert(SDL_SetJoystickVirtualButton(joystick,SDL_GAMEPAD_BUTTON_NORTH,false));
+    SDL_UpdateJoysticks();
+    SDL_UpdateGamepads();
+    assert(pad_read_state(1,&data)==0 && data.buttons==0);
+    /* Dodge / Backstep / Sprint on buttons of their own (pad.dodge=, pad.sprint=; a keyboard key for them is a
+     * bind.<action>= of the PC controls, so key.dodge= is unknown). With the PC controls off (this test's
+     * bbgpu_pc_input) each presses Circle, and nothing else. */
+    assert(bindings[IN_DODGE].pad_count==1 && bindings[IN_DODGE].pad[0]==SDL_GAMEPAD_BUTTON_LEFT_PADDLE1);
+    assert(bindings[IN_SPRINT].pad_count==1 && bindings[IN_BACKSTEP].pad_count==0 && bindings[IN_DODGE].key_count==0);
+    assert(SDL_SetJoystickVirtualButton(joystick,SDL_GAMEPAD_BUTTON_LEFT_PADDLE1,true));
+    SDL_UpdateJoysticks();
+    SDL_UpdateGamepads();
+    assert(pad_read_state(1,&data)==0 && data.buttons==BTN_CIRCLE && pad_actions==1);
+    assert(SDL_SetJoystickVirtualButton(joystick,SDL_GAMEPAD_BUTTON_LEFT_PADDLE1,false));
+    assert(SDL_SetJoystickVirtualButton(joystick,SDL_GAMEPAD_BUTTON_RIGHT_PADDLE2,true));
+    SDL_UpdateJoysticks();
+    SDL_UpdateGamepads();
+    assert(pad_read_state(1,&data)==0 && data.buttons==BTN_CIRCLE && pad_actions==4);
+    assert(SDL_SetJoystickVirtualButton(joystick,SDL_GAMEPAD_BUTTON_RIGHT_PADDLE2,false));
+    SDL_UpdateJoysticks();
+    SDL_UpdateGamepads();
+    assert(pad_read_state(1,&data)==0 && data.buttons==0 && pad_actions==0);
+    /* Quick item and personal effect buttons (pad.quick_item_2=, pad.personal_effect_6=): their bits, no game button. */
+    assert(pad_items==0 && bindings[IN_QUICK_ITEM_1].pad_count==0);
+    assert(SDL_SetJoystickVirtualButton(joystick,SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1,true));
+    assert(SDL_SetJoystickVirtualButton(joystick,SDL_GAMEPAD_BUTTON_LEFT_PADDLE2,true));
+    SDL_UpdateJoysticks();
+    SDL_UpdateGamepads();
+    assert(pad_read_state(1,&data)==0 && data.buttons==0 && pad_items==(1u<<1|1u<<11));
+    assert(SDL_SetJoystickVirtualButton(joystick,SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1,false));
+    assert(SDL_SetJoystickVirtualButton(joystick,SDL_GAMEPAD_BUTTON_LEFT_PADDLE2,false));
+    SDL_UpdateJoysticks();
+    SDL_UpdateGamepads();
+    item_square=BTN_SQUARE;
+    assert(pad_read_state(1,&data)==0 && data.buttons==BTN_SQUARE && pad_items==0);
+    item_square=0;
+    assert(pad_read_state(1,&data)==0 && data.buttons==0);
 
     static const struct { const char *name; int button; } physical[]={
         {"a",SDL_GAMEPAD_BUTTON_SOUTH}, {"b",SDL_GAMEPAD_BUTTON_EAST}, {"x",SDL_GAMEPAD_BUTTON_WEST},
@@ -300,6 +361,17 @@ int main(void) {
     PRESS(SDL_GAMEPAD_BUTTON_DPAD_DOWN,true);
     assert(data.buttons&BTN_DOWN);
     PRESS(SDL_GAMEPAD_BUTTON_DPAD_DOWN,false);
+    /* A normal button on Sprint has only its default use in a menu (no Circle with it), a paddle is still Circle. */
+    const Binding sprint_before=bindings[IN_SPRINT];
+    bindings[IN_SPRINT].pad_count=1; bindings[IN_SPRINT].pad[0]=SDL_GAMEPAD_BUTTON_SOUTH;
+    PRESS(SDL_GAMEPAD_BUTTON_SOUTH,true);
+    assert((data.buttons&(BTN_CROSS|BTN_CIRCLE))==BTN_CROSS && pad_actions==0);
+    PRESS(SDL_GAMEPAD_BUTTON_SOUTH,false);
+    bindings[IN_SPRINT].pad[0]=SDL_GAMEPAD_BUTTON_LEFT_PADDLE1;
+    PRESS(SDL_GAMEPAD_BUTTON_LEFT_PADDLE1,true);
+    assert((data.buttons&(BTN_CROSS|BTN_CIRCLE))==BTN_CIRCLE && pad_actions==4);
+    PRESS(SDL_GAMEPAD_BUTTON_LEFT_PADDLE1,false);
+    bindings[IN_SPRINT]=sprint_before;
     menu=0;
     assert(runtime_pad_default_button(BTN_CROSS,0)==SDL_GAMEPAD_BUTTON_SOUTH);
     assert(runtime_pad_default_button(BTN_OPTIONS,0)==SDL_GAMEPAD_BUTTON_START);
@@ -350,6 +422,22 @@ int main(void) {
     PRESS(SDL_GAMEPAD_BUTTON_EAST,false);
     PRESS(SDL_GAMEPAD_BUTTON_MISC6,false);
     PRESS(SDL_GAMEPAD_BUTTON_MISC5,false);
+    runtime_pad_remap_defaults();
+    /* A row takes the button of one of our own actions (quick item 1 on a paddle): the action loses it, and only that
+     * action's line is saved after the rows. */
+    const int item_row=runtime_pad_remap_rows()+IN_QUICK_ITEM_1-IN_DODGE;
+    bindings[IN_QUICK_ITEM_1].pad_count=1; bindings[IN_QUICK_ITEM_1].pad[0]=SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1;
+    assert(!runtime_pad_remap_ini(item_row,remap_key,sizeof remap_key,remap_value,sizeof remap_value));
+    runtime_pad_remap_capture(0);
+    assert(pad_read_state(1,&data)==0); /* the capture's first read: what is held then is not taken */
+    PRESS(SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1,true);
+    assert(runtime_pad_remap_capturing()<0 && bindings[IN_QUICK_ITEM_1].pad_count==0);
+    PRESS(SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1,false);
+    assert(runtime_pad_remap_ini(item_row,remap_key,sizeof remap_key,remap_value,sizeof remap_value));
+    assert(!strcmp(remap_key,"pad.quick_item_1") && !*remap_value);
+    assert(!runtime_pad_remap_ini(item_row+1,remap_key,sizeof remap_key,remap_value,sizeof remap_value));
+    assert(!runtime_pad_remap_ini(runtime_pad_remap_rows()+RUNTIME_PAD_OWN_ACTIONS,remap_key,sizeof remap_key,remap_value,
+                                  sizeof remap_value));
     runtime_pad_remap_defaults();
     /* Gestures (row 11) and Personal Effects (row 12): the touchpad's halves by default, the fingers the game's. */
     assert(runtime_pad_remap_buttons(11,remap_buttons,4)==1 && remap_buttons[0]==PAD_TOUCH_LEFT);
@@ -404,5 +492,5 @@ int main(void) {
     SDL_Quit();
     unlink(path);
     unlink(config);
-    puts("PASS: pad ABI, debug camera chord, left/right clicks, SDL touch coordinates, overlay capture, controls, menu buttons, every button remapped at once");
+    puts("PASS: pad ABI, debug camera chord, left/right clicks, SDL touch coordinates, overlay capture, controls, menu buttons, dodge/backstep/sprint buttons, item buttons, every button remapped at once");
 }

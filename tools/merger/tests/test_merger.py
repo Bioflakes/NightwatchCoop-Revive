@@ -2,6 +2,8 @@
 
   C:/msys64/clang64/bin/python.exe -I -B -m unittest discover -s tools/merger/tests
 """
+import concurrent.futures
+import concurrent.futures.process
 import io
 import json
 import os
@@ -10,11 +12,13 @@ import struct
 import sys
 import tempfile
 import unittest
+import zlib
 from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import synth  # noqa: E402
-from common import MergeError, Report, containers  # noqa: E402
+from common import CHUNK, PACKED, STORED, MergeError, Report, containers, dcx_write  # noqa: E402
 import merger  # noqa: E402
 from merge_any import Context, merge_bnd  # noqa: E402
 from merge_fmg import merge_fmg  # noqa: E402
@@ -349,7 +353,8 @@ class BndTests(unittest.TestCase):
                          [("tex_a", b"a" * 32), ("tex_b", b"b" * 16), ("tex_c", b"C" * 8)])
         c = synth.tpf([("tex_a", b"z" * 32), ("tex_b", b"B" * 16)])
         out, _ = merge_tpf("", vanilla, [("A", a), ("C", c)], report)
-        self.assertEqual(report.lines, ["CONFLICT menu\\x.tpf.dcx texture tex_a: A 32 bytes, C 32 bytes -> C wins"])
+        self.assertEqual(report.lines, ["CONFLICT menu\\x.tpf.dcx texture tex_a (overlapping BC blocks = 2): "
+                                        "A repaints, C repaints -> C wins"])
 
 
 class TaeTests(unittest.TestCase):
@@ -442,7 +447,9 @@ class HksTests(unittest.TestCase):
         self.assertIn("return 22", out)
         self.assertNotIn("return 21", out)
         self.assertEqual(report.lines, ['CONFLICT action\\script\\c0000.hks function Beta, line 2: A 1 line '
-                                        '"return 21", B 1 line "return 22" -> B wins'])
+                                        '"return 21", B 1 line "return 22" -> B wins',
+                                        'INFO action\\script\\c0000.hks: function Beta, line 2: kept of B: return 22; lost of '
+                                        'A: return 21'])
 
     def test_line_merge_inside_a_function(self):
         a = HKS_BASE.replace("    if x then", "    if y then")
@@ -563,7 +570,7 @@ class EndToEndTests(unittest.TestCase):
         # Both mods' rows for s000000001 read the same, but their sound/x.wav differ: a conflict too.
         self.assertIn('CONFLICT nightwatch\\sounds.json event s000000001: Mod A {"event": "s000000001", "file": '
                       '"sound/x.wav"}, Mod B {"event": "s000000001", "file": "sound/x.wav"} -> Mod B wins', text)
-        self.assertEqual(lines[-1], "DONE 4 files, 3 conflicts")
+        self.assertEqual(lines[-1], "DONE 4 files, 3 conflicts, 1 not merged")
         payload = containers.dcx_read(open(os.path.join(out, "dvdroot_ps4", "param", "gameparam",
                                                         "gameparam.parambnd.dcx"), "rb").read())[0]
         param = containers.bnd4_read(payload)["entries"][0][3]
@@ -613,6 +620,62 @@ class EndToEndTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         with open(os.path.join(out2, "party_host_only.txt"), encoding="utf-8") as f:
             self.assertEqual([x for x in f.read().splitlines() if not x.startswith("#")], ["12104900", "12204900"])
+
+    def test_the_files_of_a_sound_bank_come_from_one_mod(self):
+        """A bank's .fev holds the hash of its .fsb files: the last mod that changes one of them brings them all."""
+        def merge(number, *mods, game=("x.fev", "x.fsb")):
+            """What the result has of the bank, and the lines about it. mods = {file: bytes}, None for the game's."""
+            root = os.path.join(self.dir, "banks%d" % number)
+            shutil.copytree(self.game, os.path.join(root, "CUSA03173"))
+            for name in game:
+                synth.write(os.path.join(root, "CUSA03173", "dvdroot_ps4", "sound", name), b"game " + name.encode())
+            folders = []
+            for name, files in zip("ABC", mods):
+                folders.append(os.path.join(root, name))
+                synth.write(os.path.join(folders[-1], "dvdroot_ps4", "chr", name + ".bin"), b"x")
+                for file, data in files.items():
+                    synth.write(os.path.join(folders[-1], "dvdroot_ps4", "Sound", file),
+                                b"game " + file.encode() if data is None else data)
+            out = os.path.join(root, "Merged")
+            with mock.patch.object(self, "game", os.path.join(root, "CUSA03173")):
+                code, lines, err = self.run_merge(out, folders)
+            self.assertEqual(code, 0, err)
+            got = {k[6:]: v[1] for k, v in merger.game_files(out).items() if k.startswith("sound/")}
+            for name, path in got.items():
+                with open(path, "rb") as f:
+                    got[name] = f.read()
+            self.assertEqual(lines[-1].split(",")[0], "DONE %d files" % (len(got) + len(mods)))
+            return got, [line for line in lines if line.startswith(("CONFLICT", "NOT MERGED"))]
+
+        both = {"x.fev": b"A fev", "x.fsb": b"A fsb"}
+        left = ("CONFLICT Sound\\x.fev left out for the game's own, a sound bank's files must come from one mod: A changes "
+                "x.fev, x.fsb, B changes x.fsb -> B wins")
+        whole = "NOT MERGED Sound\\x.fsb: A, B -> B wins"
+        got, lines = merge(1, both, {"x.fsb": b"B fsb"})
+        self.assertEqual(got, {"x.fsb": b"B fsb"})
+        self.assertEqual([lines[0], lines[1][:len(whole)], len(lines)], [left, whole, 2])
+        # The last mod ships the game's own .fev beside its .fsb: that one stays, not the earlier mod's.
+        got, lines = merge(2, both, {"x.fsb": b"B fsb", "x.fev": None})
+        self.assertEqual((got, lines[0]), ({"x.fsb": b"B fsb", "x.fev": b"game x.fev"}, left))
+        # One half each.
+        got, lines = merge(3, {"x.fsb": b"A fsb"}, {"x.fev": b"B fev"})
+        self.assertEqual((got, len(lines)), ({"x.fev": b"B fev"}, 1))
+        # The last one ships both; a mod with the game's own files changes nothing.
+        self.assertEqual(merge(4, {"x.fsb": b"A fsb"}, both)[0], both)
+        self.assertEqual(merge(5, both, {"x.fsb": None}), (both, []))
+        self.assertEqual(merge(6, both, {"x.fsb": b"B fsb"}, {"x.fsb": None, "x.fev": None})[0],
+                         {"x.fsb": b"B fsb", "x.fev": b"game x.fev"})
+        # Languages belong to one .fev; without one they do not touch each other.
+        voices = ("x.fev", "x_eng.fsb", "x_jaj.fsb")
+        got, lines = merge(7, {"x.fev": b"A fev", "x_eng.fsb": b"A eng"}, {"x_jaj.fsb": b"B jaj"}, game=voices)
+        self.assertEqual((got, len(lines)), ({"x_jaj.fsb": b"B jaj"}, 1))
+        self.assertIn("x.fev and x_eng.fsb left out", lines[0])
+        got = merge(8, {"x_eng.fsb": b"A eng"}, {"x_jaj.fsb": b"B jaj", "x.fev": None}, game=voices)
+        self.assertEqual(got, ({"x_eng.fsb": b"A eng", "x_jaj.fsb": b"B jaj", "x.fev": b"game x.fev"}, []))
+        # A bank the game does not have.
+        got, lines = merge(9, both, {"x.fsb": b"B fsb"}, game=())
+        self.assertEqual(got, {"x.fsb": b"B fsb"})
+        self.assertIn("x.fev left out, a sound", lines[0])
 
     def test_sound_file_outside_the_mod_is_not_copied(self):
         synth.write(os.path.join(self.dir, "mods", "secret.wav"), b"not the mod's")
@@ -692,6 +755,51 @@ class EndToEndTests(unittest.TestCase):
         self.assertEqual(rows[-10:], [{"speffect": i, "part": "b_%d" % i} for i in range(1, 11)])
         self.assertIn("INFO nightwatch\\animated_attachments.json: more than the game takes (64 rows, 1 MiB): 6 rows "
                       "of the earliest mods left out (Mod A 6)", lines)
+
+    def test_other_processes_merge_the_same(self):
+        """Files merged in other processes, in threads, and here after a process died: the same mod and the same log."""
+        class Dies:
+            def __init__(self, *args, **kwargs):
+                self.left = 1
+
+            def submit(self, *args):
+                if not self.left:
+                    raise concurrent.futures.process.BrokenProcessPool("gone")
+                self.left -= 1
+                future = concurrent.futures.Future()
+                future.set_exception(concurrent.futures.process.BrokenProcessPool("died"))
+                return future
+
+            def shutdown(self, cancel_futures):
+                pass
+
+        def result(folder, worth, pool=concurrent.futures.ProcessPoolExecutor):
+            out = os.path.join(self.dir, folder, "Merged")
+            with mock.patch.object(merger, "WORTH", worth), mock.patch.object(
+                    concurrent.futures, "ProcessPoolExecutor", pool):
+                code, lines, err = self.run_merge(out)
+            self.assertEqual(code, 0, err)
+            files = {}
+            for rel, (_, path) in merger.game_files(out).items():
+                with open(path, "rb") as f:
+                    files[rel] = f.read()
+            return files, lines
+
+        threads = result("w1", 1 << 40)
+        self.assertEqual(result("w2", 0), threads)
+        self.assertEqual(result("w3", 0, Dies), threads)
+
+    def test_large_files_are_packed_in_chunks(self):
+        header = synth.dcx(b"")[:0x4c]
+        block = bytes(range(256)) * 16 + os.urandom(4096)
+        for size in (0, 5, 2 * CHUNK - 1, 2 * CHUNK, 2 * CHUNK + 1, 3 * CHUNK + 777):
+            payload = (block * (size // len(block) + 1))[:size]
+            for level in (PACKED, STORED):
+                packed = dcx_write(payload, header, level)
+                self.assertEqual(containers.dcx_read(packed)[0], payload)
+                stream = zlib.decompressobj()  # one stream with nothing behind it
+                stream.decompress(packed[0x4c:])
+                self.assertTrue(stream.eof and not stream.unused_data)
 
     def test_log_inside_the_output_is_refused(self):
         out = os.path.join(self.dir, "o5", "Merged")

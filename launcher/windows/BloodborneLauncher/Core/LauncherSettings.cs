@@ -41,6 +41,7 @@ namespace BloodborneLauncher.Core
             ["display_device"] = "",
             ["present_mode"] = "Mailbox",
             ["fps_mode"] = "60",
+            ["fps_custom"] = GameEnvironment.CustomFpsDefault,  // fps_mode "custom": the frame limit, 30 to 1000
             ["draw_pipe"] = "",
             ["readbacks"] = "",
             ["legacy_cpu"] = "",
@@ -69,6 +70,9 @@ namespace BloodborneLauncher.Core
             ["safe_mode_next"] = false,
             ["memory_check_off"] = false,
             ["discord_hidden"] = false,
+            // The Discord status on the Nightwatch app (Core/DiscordPresence) and what it shows.
+            ["discord_status_on"] = true,
+            ["discord_show_place"] = true,
             ["hardware_offered"] = false,
             ["setup_shown"] = false, // the setup guide opened once (Views/SetupGuide.cs)
             ["cheat_vials_amount"] = 20,

@@ -19,23 +19,56 @@
 #include "shader_recompiler/frontend/fetch_shader.h"
 #include "shader_recompiler/info.h"
 #include "video_core/cache_storage.h"
+#include "video_core/renderer_vulkan/motion_target.h"
 #include "video_core/renderer_vulkan/vk_camera_motion.h"
 #include "video_core/renderer_vulkan/vk_effect_shaders.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_hdr_channel.h"
+#include "video_core/renderer_vulkan/permutation_fill_rules.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
+#include "video_core/renderer_vulkan/warmup_guard_rules.h"
 
 namespace Serialization {
 /* You should increment versions below once corresponding serialization scheme is changed. */
 static constexpr u32 ShaderBinaryVersion = 7u; // bbport: interpolated integer fix (Pascal)
 static constexpr u32 MotionShaderBinaryVersion = 8u; // runtime address descriptor, set 1
 static constexpr u32 CaptureShaderBinaryVersion = 9u; // bbport: + position capture (ray traced lighting)
+static constexpr u32 PackedMotionShaderBinaryVersion = 10u; // pixel shaders writing the RG32UI motion target
+static constexpr u32 PlainMotionShaderBinaryVersion = 11u; // motion vertex shaders with one plain store
+static constexpr u32 PlainMotionCaptureShaderBinaryVersion = 12u; // the same with position capture
 static constexpr u32 ShaderMetaVersion = 8u; // bbport: HwFragmentRuntimeInfo::depth_first
 static constexpr u32 PipelineKeyVersion = 6u; // pointer-free pipeline state + generated fragment
 } // namespace Serialization
 
 namespace Vulkan {
+
+namespace {
+
+/// The version a shader's stored SPIR-V must carry. bbport: pixel shaders of the RGBA32F motion
+/// target (BB_OBJECT_MOTION_PACKED=0) keep the version they always had; the packed ones have their
+/// own, so neither is ever used for the other's attachment. Not part of the specialization: the
+/// cache recompile and the catalog seed (bb-shader-lab) turn old records into today's by themselves.
+u32 BinaryVersion(Shader::HwStage stage, const Shader::RuntimeInfo& runtime) {
+    using Shader::MotionVectors;
+    if (stage == Shader::HwStage::Vertex && runtime.hw.vs.motion_vectors) {
+        // Capture alone stores no motion positions: one version whatever the switch says.
+        const bool capture = runtime.hw.vs.motion_vectors & MotionVectors::VertexCapture;
+        if (MotionVectors::plain_stores &&
+            (runtime.hw.vs.motion_vectors & MotionVectors::VertexOutputs)) {
+            return capture ? Serialization::PlainMotionCaptureShaderBinaryVersion
+                           : Serialization::PlainMotionShaderBinaryVersion;
+        }
+        return capture ? Serialization::CaptureShaderBinaryVersion
+                   : Serialization::MotionShaderBinaryVersion;
+    }
+    if (stage == Shader::HwStage::Fragment && runtime.hw.fs.motion_vectors && MotionVectors::packed) {
+        return Serialization::PackedMotionShaderBinaryVersion;
+    }
+    return Serialization::ShaderBinaryVersion;
+}
+
+} // namespace
 
 void RegisterPipelineData(const ComputePipelineKey& key,
                           ComputePipeline::SerializationSupport& sdata) {
@@ -81,12 +114,7 @@ std::vector<u8> SerializeShaderMeta(const Shader::Info& info, const Shader::Stag
     Serialization::Writer meta{ar};
 
     meta.Write(Serialization::ShaderMetaVersion);
-    const bool vertex_motion = info.hw_stage == Shader::HwStage::Vertex &&
-                               spec.runtime_info.hw.vs.motion_vectors;
-    const bool vertex_capture = vertex_motion && (spec.runtime_info.hw.vs.motion_vectors & 2) != 0;
-    meta.Write(vertex_capture  ? Serialization::CaptureShaderBinaryVersion
-               : vertex_motion ? Serialization::MotionShaderBinaryVersion
-                               : Serialization::ShaderBinaryVersion);
+    meta.Write(BinaryVersion(info.hw_stage, spec.runtime_info));
     meta.Write(perm_hash);
     meta.Write(perm_idx);
     spec.Serialize(ar);
@@ -95,18 +123,23 @@ std::vector<u8> SerializeShaderMeta(const Shader::Info& info, const Shader::Stag
 }
 
 bool ReadShaderMetaSpec(std::vector<u8>&& blob, Shader::StageSpecialization& spec, size_t& perm_idx) {
-    Serialization::Archive ar{std::move(blob)};
-    Serialization::Reader meta{ar};
-    u32 meta_version{}, binary_version{};
-    u64 perm_hash{};
-    meta.Read(meta_version);
-    if (meta_version != Serialization::ShaderMetaVersion) {
+    // A record cut short or with a wrong count is one that cannot be read, not the end of the seed.
+    try {
+        Serialization::Archive ar{std::move(blob)};
+        Serialization::Reader meta{ar};
+        u32 meta_version{}, binary_version{};
+        u64 perm_hash{};
+        meta.Read(meta_version);
+        if (meta_version != Serialization::ShaderMetaVersion) {
+            return false;
+        }
+        meta.Read(binary_version);
+        meta.Read(perm_hash);
+        meta.Read(perm_idx);
+        return spec.Deserialize(ar);
+    } catch (const std::exception&) {
         return false;
     }
-    meta.Read(binary_version);
-    meta.Read(perm_hash);
-    meta.Read(perm_idx);
-    return spec.Deserialize(ar);
 }
 
 void RegisterShaderMeta(const Shader::Info& info,
@@ -121,12 +154,7 @@ void RegisterShaderMeta(const Shader::Info& info,
     Serialization::Writer meta{ar};
 
     meta.Write(Serialization::ShaderMetaVersion);
-    const bool vertex_motion = info.hw_stage == Shader::HwStage::Vertex &&
-                               spec.runtime_info.hw.vs.motion_vectors;
-    const bool vertex_capture = vertex_motion && (spec.runtime_info.hw.vs.motion_vectors & 2) != 0;
-    meta.Write(vertex_capture  ? Serialization::CaptureShaderBinaryVersion
-               : vertex_motion ? Serialization::MotionShaderBinaryVersion
-                               : Serialization::ShaderBinaryVersion);
+    meta.Write(BinaryVersion(info.hw_stage, spec.runtime_info));
 
     meta.Write(perm_hash);
     meta.Write(perm_idx);
@@ -161,9 +189,8 @@ bool LoadShaderMeta(Serialization::Archive& ar, Shader::Info& info,
 
     u32 binary_version{};
     meta.Read(binary_version);
-    if (binary_version != Serialization::ShaderBinaryVersion &&
-        binary_version != Serialization::MotionShaderBinaryVersion &&
-        binary_version != Serialization::CaptureShaderBinaryVersion) {
+    if (binary_version < Serialization::ShaderBinaryVersion ||
+        binary_version > Serialization::PlainMotionCaptureShaderBinaryVersion) {
         return false;
     }
 
@@ -179,14 +206,9 @@ bool LoadShaderMeta(Serialization::Archive& ar, Shader::Info& info,
         return false;
     }
 
-    // Only old motion vertex binaries embed process-local addresses. Other v7 shaders remain
-    // reusable; v8 motion binaries load the current addresses from a renderer-owned descriptor.
-    const bool vertex_motion = info.hw_stage == Shader::HwStage::Vertex &&
-                               spec.runtime_info.hw.vs.motion_vectors;
-    const bool vertex_capture = vertex_motion && (spec.runtime_info.hw.vs.motion_vectors & 2) != 0;
-    if (binary_version != (vertex_capture  ? Serialization::CaptureShaderBinaryVersion
-                           : vertex_motion ? Serialization::MotionShaderBinaryVersion
-                                           : Serialization::ShaderBinaryVersion)) {
+    // v7 motion vertex binaries embed process-local addresses; later ones load them from a
+    // renderer-owned descriptor. Other v7 shaders remain reusable.
+    if (binary_version != BinaryVersion(info.hw_stage, spec.runtime_info)) {
         return false;
     }
 
@@ -315,6 +337,11 @@ bool GraphicsPipeline::SerializationSupport::Deserialize(Serialization::Archive&
 
 bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar, bool legacy) {
     sel.graphics_key.Deserialize(ar);
+    // bbport: a key stored with the other motion target format (an older engine, the catalog,
+    // BB_OBJECT_MOTION_PACKED the other way) builds the pipeline this run draws with.
+    if (sel.graphics_key.motion_vectors & Shader::MotionVectors::VertexOutputs) {
+        MotionTarget::SetAttachment(sel.graphics_key, Shader::MotionVectors::packed);
+    }
     if (sel.graphics_key.motion_vectors &&
         !instance.GetPhysicalDevice().getFeatures().vertexPipelineStoresAndAtomics) {
         return false;
@@ -541,6 +568,90 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage, 
     return true;
 }
 
+// bbport (after Supermedo 4c59e6304, FillPermutations): the warm-up loads a program's
+// permutations only through the cached pipelines that use them. A permutation stored on disk
+// that no cached pipeline uses (a motion-capable draw first makes the ordinary variant of its
+// stages to read their resources, then draws with the motion variant) was never loaded, so
+// GetProgram translated it again at its first draw in play and stored it under yet another
+// index. Here every cached permutation of a loaded program is taken in, the holes and the indices
+// past the last one used, through LoadPipelineStage (effect shader replacement, Patched, the
+// HDR chain) as the pipelines' own stages are. Their WarmUpMotion half is not needed here (our
+// motion pipelines are preloaded through an address descriptor). Decisions:
+// permutation_fill_rules.h.
+u32 PipelineCache::FillPermutations() {
+    auto& database = Storage::DataBase::Instance();
+    const auto* regs = sel.regs;
+    const bool stores_and_atomics =
+        instance.GetPhysicalDevice().getFeatures().vertexPipelineStoresAndAtomics;
+    const bool capture_on = instance.IsRayQuerySupported() && CameraMotion::EnabledAtStart();
+    std::vector<std::pair<size_t, Program*>> programs;
+    programs.reserve(program_cache.size());
+    for (const auto& [hash, program] : program_cache) {
+        if (program) {
+            programs.emplace_back(hash, program.get());
+        }
+    }
+    u32 filled = 0;
+    for (const auto& [hash, program] : programs) {
+        for (size_t idx = 0;; ++idx) {
+            const size_t count = program->modules.size();
+            const bool loaded = idx < count && program->modules[idx].module;
+            const auto step = PermutationFill::Next(idx, count, loaded);
+            if (step == PermutationFill::Step::Stop) {
+                break;
+            }
+            if (step == PermutationFill::Step::Skip) {
+                continue;
+            }
+            const u64 perm_hash = HashCombine(hash, idx);
+            std::vector<u8> meta_blob;
+            database.Load(Storage::BlobType::ShaderMeta, fmt::format("{:#018x}", perm_hash),
+                          meta_blob);
+            if (meta_blob.empty()) {
+                if (PermutationFill::StopOnMissing(idx, count)) {
+                    break;
+                }
+                continue;
+            }
+            try {
+                // A first read of the record decides; LoadPipelineStage reads it again.
+                Shader::Info info{};
+                std::optional<Shader::Gcn::FetchShaderData> fetch;
+                Shader::StageSpecialization spec{};
+                spec.info = &info;
+                size_t perm_idx{};
+                Serialization::Archive peek{std::vector<u8>(meta_blob)};
+                if (!LoadShaderMeta(peek, info, fetch, spec, perm_idx, perm_hash) ||
+                    perm_idx != idx || info.pgm_hash != hash) {
+                    continue;
+                }
+                const bool vertex_motion = info.hw_stage == Shader::HwStage::Vertex &&
+                                           spec.runtime_info.hw.vs.motion_vectors;
+                const bool vertex_capture =
+                    vertex_motion && (spec.runtime_info.hw.vs.motion_vectors & 2) != 0;
+                if (!PermutationFill::Keep(vertex_motion, vertex_capture, stores_and_atomics,
+                                           capture_on)) {
+                    continue;
+                }
+                spec.info = &program->info;
+                if (std::ranges::find(program->modules, spec, &Program::Module::spec) !=
+                    program->modules.end()) {
+                    continue; // already loaded under another index
+                }
+                Serialization::Archive ar{std::move(meta_blob)};
+                if (LoadPipelineStage(ar, 0, perm_hash)) {
+                    ++filled;
+                }
+            } catch (const std::exception& error) {
+                LOG_WARNING(Render, "Shader permutation {:#018x} left out: {}", perm_hash,
+                            error.what());
+            }
+        }
+    }
+    sel = {.regs = regs}; // LoadPipelineStage left this permutation's stage 0 selection
+    return filled;
+}
+
 void PipelineCache::WarmUp() {
     {
         std::scoped_lock lock{progress_mutex};
@@ -613,7 +724,11 @@ void PipelineCache::WarmUp() {
     // warmup.running, one a line (the OS keeps the write when the process dies); the next start
     // leaves those pipelines out and builds the others. BB_WARMUP_GUARD=0: not used.
     std::unordered_set<std::string> crashed;
+    bool fill_crashed = false;
     std::filesystem::path guard_path;
+    // What warmup.off and permutations.off hold: the driver and engine build that crashed.
+    const std::string off_id = "driver " + std::to_string(instance.GetDriverVersion()) +
+                               ", engine built " + __DATE__ + " " + __TIME__;
     if (const auto folder = database.FolderPath(); !folder.empty()) {
         const char* guard_env = std::getenv("BB_WARMUP_GUARD");
         if (!(guard_env && guard_env[0] == '0')) {
@@ -623,10 +738,17 @@ void PipelineCache::WarmUp() {
                     while (!line.empty() && (line.back() == ' ' || line.back() == '\r')) {
                         line.pop_back();
                     }
-                    if (!line.empty()) {
+                    if (line == PermutationFill::GuardEntry) {
+                        fill_crashed = true; // FillPermutations, not a pipeline (below)
+                    } else if (!line.empty()) {
                         crashed.insert(line);
                     }
                 }
+            }
+            if (fill_crashed) {
+                // Kept now: warmup.running is started afresh below, and a start that ends in the
+                // warm-up would forget the crash.
+                std::ofstream{folder / "permutations.off", std::ios::trunc} << off_id << '\n';
             }
             for (const auto& name : crashed) {
                 database.Remove(Storage::BlobType::PipelineKey, name);
@@ -639,37 +761,38 @@ void PipelineCache::WarmUp() {
     }
     // bbport: a driver that crashes in the warm-up may do so on many cached pipelines: on an
     // RX 9070 XT (0.9.37 beta 6, the first engine to read every record) each start ended in it,
-    // eight more pipelines left out each time. After one crash the warm-up stays off with this
-    // driver and engine build; the pipelines compile in play, as before beta 6. Another driver or
-    // engine build tries it again.
+    // eight more pipelines left out each time. After the first crash the warm-up runs on one thread
+    // without the pipelines of the crash, after the second it stays off (warmup_guard_rules.h), both
+    // with this driver and engine build; the pipelines compile in play, as before beta 6. Another
+    // driver or engine build starts over.
+    WarmupGuard::State ended;
     if (!guard_path.empty()) {
         const auto off_path = guard_path.parent_path() / "warmup.off";
-        const std::string off_id = "driver " + std::to_string(instance.GetDriverVersion()) +
-                                   ", engine built " + __DATE__ + " " + __TIME__;
-        bool off = !crashed.empty();
-        if (off) {
-            std::ofstream{off_path, std::ios::trunc} << off_id << '\n';
-        } else if (std::ifstream last{off_path}; last) {
-            std::string line;
-            std::getline(last, line);
-            while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) {
-                line.pop_back();
-            }
-            off = line == off_id;
-            last.close();
-            if (!off) {
-                std::error_code ignored;
-                std::filesystem::remove(off_path, ignored);
-            }
+        std::string text;
+        if (std::ifstream last{off_path, std::ios::binary}; last) {
+            text.assign(std::istreambuf_iterator<char>{last}, {});
         }
-        if (off) {
+        ended = WarmupGuard::Next(text, off_id, !crashed.empty());
+        if (!crashed.empty()) {
+            std::ofstream{off_path, std::ios::binary | std::ios::trunc} << WarmupGuard::Text(ended, off_id);
+        } else if (!ended.ended && !text.empty()) {
+            std::error_code ignored;
+            std::filesystem::remove(off_path, ignored);
+        }
+        if (ended.OneThread() && !ended.Off()) {
+            std::printf("GPU cache: built on one thread: the GPU driver crashed in an earlier start's "
+                        "warm-up (%s; delete warmup.off in the cache folder for all threads)\n",
+                        off_id.c_str());
+            std::fflush(stdout);
+        }
+        if (ended.Off()) {
             std::error_code ignored;
             std::filesystem::remove(guard_path, ignored);
             {
                 std::scoped_lock lock{progress_mutex};
                 precache_progress.rejected = precache_progress.total;
             }
-            std::printf("GPU cache: not built at the start: the GPU driver crashed in the start's "
+            std::printf("GPU cache: not built at the start: the GPU driver crashed twice in the start's "
                         "warm-up (%s); pipelines compile in play until the driver or the engine "
                         "changes (delete warmup.off in the cache folder to try again)\n",
                         off_id.c_str());
@@ -753,9 +876,12 @@ void PipelineCache::WarmUp() {
     if (const char* env = std::getenv("BB_WARMUP_THREADS"); env && env[0]) {
         threads = std::clamp(std::atoi(env), 1, 32);
     }
+    if (ended.OneThread()) {
+        threads = 1;
+    }
     threads = u32(std::min<size_t>(threads, std::max<size_t>(batch.jobs.size(), 1)));
     std::atomic<size_t> next_job{0};
-    std::atomic<u32> refused{0};
+    std::vector<const std::string*> refused; // under guard_mutex
     const auto worker = [&] {
         for (size_t i; (i = next_job.fetch_add(1)) < batch.jobs.size();) {
             {
@@ -770,7 +896,10 @@ void PipelineCache::WarmUp() {
                 write_guard();
             }
             if (!created) {
-                refused.fetch_add(1);
+                {
+                    std::scoped_lock lock{guard_mutex};
+                    refused.push_back(job_names[i]);
+                }
                 LOG_WARNING(Render, "Skipping pipeline {}: the driver refused it", *job_names[i]);
             }
             std::scoped_lock lock{progress_mutex};
@@ -786,8 +915,22 @@ void PipelineCache::WarmUp() {
     for (auto& thread : pool) {
         thread.join();
     }
-    // A pipeline the driver refuses is a damaged cache entry, as one whose record fails to load.
-    damaged += refused.load();
+    // A pipeline the driver refuses is left out alone and compiles again when a draw needs it: its
+    // record was read whole, and one from the shader catalog may come from another GPU. (It counted
+    // as damaged and the whole cache was emptied, at every start once the catalog was seeded again.)
+    if (!refused.empty()) {
+        for (const auto* name : refused) {
+            database.Remove(Storage::BlobType::PipelineKey, *name);
+        }
+        const auto drop_refused = [](auto& pipelines) {
+            for (auto it = pipelines.begin(); it != pipelines.end();) {
+                it = it->second && it->second->IsReady() && !it->second->Handle() ? pipelines.erase(it)
+                                                                                 : std::next(it);
+            }
+        };
+        drop_refused(graphics_pipelines);
+        drop_refused(compute_pipelines);
+    }
     sel = {.regs = regs};
     if (guard.is_open()) {
         guard.close();
@@ -826,6 +969,56 @@ void PipelineCache::WarmUp() {
                 status.rejected, std::chrono::duration<double>(rebuilt_at - warmup_start).count(),
                 threads);
     std::fflush(stdout);
+    // bbport (Supermedo 4c59e6304): the cached permutations no cached pipeline uses
+    // (FillPermutations). BB_WARM_PERMUTATIONS=0: left out, they translate at their first draw.
+    // Guarded as the pipelines are: while it runs warmup.running holds GuardEntry; a driver crash
+    // making these modules leaves it there, and from the next start the fill stays off with this
+    // driver and engine build (permutations.off, as warmup.off), the pipeline warm-up still runs.
+    bool fill_off = false;
+    if (!guard_path.empty()) {
+        const auto fill_off_path = guard_path.parent_path() / "permutations.off";
+        std::error_code ignored;
+        if (fill_crashed) {
+            fill_off = true;
+        } else if (std::ifstream last{fill_off_path}; last) {
+            std::string line;
+            std::getline(last, line);
+            while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) {
+                line.pop_back();
+            }
+            fill_off = line == off_id;
+            last.close();
+            if (!fill_off) {
+                std::filesystem::remove(fill_off_path, ignored);
+            }
+        }
+        if (fill_off) {
+            std::filesystem::remove(guard_path, ignored);
+            std::printf("GPU cache: more cached shader permutations not loaded at the start: the GPU "
+                        "driver crashed loading them (%s; delete permutations.off in the cache "
+                        "folder to try again)\n",
+                        off_id.c_str());
+            std::fflush(stdout);
+        }
+    }
+    if (!damaged && !fill_off && PermutationFill::Enabled(std::getenv("BB_WARM_PERMUTATIONS"))) {
+        if (!guard_path.empty()) {
+            std::ofstream{guard_path, std::ios::trunc} << PermutationFill::GuardEntry << '\n';
+        }
+        const auto fill_start = std::chrono::steady_clock::now();
+        const u32 filled = FillPermutations();
+        if (!guard_path.empty()) {
+            std::error_code ignored;
+            std::filesystem::remove(guard_path, ignored);
+        }
+        std::printf("GPU cache: %u more cached shader permutations loaded at the start in %.0f ms "
+                    "(BB_WARM_PERMUTATIONS)\n",
+                    filled,
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                              fill_start)
+                        .count());
+        std::fflush(stdout);
+    }
     database.FinishPreload();
     complete();
 }

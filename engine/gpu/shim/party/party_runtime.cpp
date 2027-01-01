@@ -66,6 +66,7 @@
 #include "../net/party_transport.h"
 #include "../net/party_util.h"
 #include "../../bbnet.h"
+#include "../../../src/replace_file.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1136,6 +1137,10 @@ void on_state(LinkState s, const std::string& detail) {
             r.rpc_wired = true;
         }
         if (rg && wire) {
+            // set_rpc last: it wakes the requests that waited for the link, and they read the two below.
+            const bool lb = bbnet::party::ip_is_loopback(r.host_ip_nbo);
+            rg->set_host_endpoint(r.host_ip_nbo, r.host_port, lb);
+            bbnet::session::set_stun_server(bbnet::party::ip_text(r.host_ip_nbo), r.host_port);
             rg->set_rpc([link](const char* kind, const std::string& req, std::string& reply, std::string& error,
                                int timeout_ms) {
                 std::string out;
@@ -1146,9 +1151,6 @@ void on_state(LinkState s, const std::string& detail) {
                 reply = std::move(out);
                 return true;
             });
-            const bool lb = bbnet::party::ip_is_loopback(r.host_ip_nbo);
-            rg->set_host_endpoint(r.host_ip_nbo, r.host_port, lb);
-            bbnet::session::set_stun_server(bbnet::party::ip_text(r.host_ip_nbo), r.host_port);
             plog("transport: RPC and events over the party link; STUN at %s:%u",
                  bbnet::party::ip_text(r.host_ip_nbo).c_str(), r.host_port);
         } else if (!rg) {
@@ -1817,19 +1819,8 @@ bool stopping() {
 void write_text_file(const fs::path& path, const std::string& text) {
     std::error_code ec;
     if (path.has_parent_path()) fs::create_directories(path.parent_path(), ec);
-    const fs::path tmp = path.string() + ".tmp";
-    {
-        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-        if (!f) {
-            plog("warning: cannot write %s", path.string().c_str());
-            return;
-        }
-        f << text;
-    }
-    fs::rename(tmp, path, ec);  // replaces on Windows too (MoveFileEx REPLACE_EXISTING)
-    if (ec) {
-        fs::remove(path, ec);
-        fs::rename(tmp, path, ec);
+    if (bb_replace_file(path.string().c_str(), text.data(), text.size())) {
+        plog("warning: cannot write %s; the old one is kept", path.string().c_str());
     }
 }
 
@@ -3548,6 +3539,11 @@ void rejoin_main() {
     if (old) old->stop(true);  // a Rejected / Stopped link: only joins its threads
     bridge::OnRejoining();
     auto* link = new PartyLink(cfg, make_callbacks(host));
+    // Nightwatch: the new link sends from the party port and asks the route table, as the first one does (start_host /
+    // start_guest). Without these a Rejoin or an invader's retry dialed the host from its own socket: a host reached only
+    // by punch, IPv6, a member relay or the relay of last resort answered "the host cannot be reached" (15 Dec).
+    attach_udp_path(link);
+    if (!host) netroute::AttachLink(link);
     {
         std::lock_guard<std::mutex> lk(r.mu);
         r.link = link;
@@ -3797,23 +3793,27 @@ void runtime_host_cooperators(int cooperators) {
     const int before = prev;
     prev = cooperators;
     if (before < 0 || cooperators >= before) return;
+    PartyLink* link;
     {
         std::lock_guard<std::mutex> lk(R().mu);
         if (R().st.role != RuntimeRole::Host) return;
+        link = R().link;
     }
-    std::vector<std::string> silent;
+    std::set<std::string> silent, in_world;
     {
         std::lock_guard<std::mutex> lk(g_lost_mu);
         for (const auto& [name, why] : g_lost_why)
-            if (silent_loss(why)) silent.push_back(name);
+            if (silent_loss(why)) silent.insert(name);
     }
-    int left = before - cooperators;
-    for (const std::string& name : silent) {
-        if (left-- <= 0) break;
-        if (bbnet::party::PartyHostService::instance().member_timed_out(name))
-            plog("%s: our game dropped it during the outage (cooperators %d -> %d): its room membership ended",
-                 name.c_str(), before, cooperators);
-    }
+    if (silent.empty() || !link) return;
+    // The count falls for a player who leaves too, not only for a silent one: who is still in our world decides.
+    for (const RosterEntry& e : link->roster())
+        if (e.connected && !e.invader && (e.state == MemberState::InHostWorld || e.state == MemberState::Dead))
+            in_world.insert(e.name);
+    for (const std::string& name :
+         bbnet::party::PartyHostService::instance().cooperators_dropped(cooperators, silent, in_world))
+        plog("%s: our game dropped it during the outage (cooperators %d -> %d): its room membership ended", name.c_str(),
+             before, cooperators);
 }
 
 }  // namespace party

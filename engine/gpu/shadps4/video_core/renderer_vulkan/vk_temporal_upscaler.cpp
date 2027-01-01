@@ -11,6 +11,7 @@
 #include "engine/loading.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -26,9 +27,11 @@
 #include "bbport_toggles.h"
 #include "ffx_vk_portable.h"
 #include "video_core/host_shaders/upscale_merge_comp.h"
+#include "video_core/renderer_vulkan/motion_target.h"
 #include "video_core/host_shaders/upscale_debug_comp.h"
 #include "video_core/host_shaders/upscale_debug_ldr_comp.h"
 #include "video_core/host_shaders/upscale_reactive_comp.h"
+#include "video_core/host_shaders/particle_mask_comp.h"
 #include "video_core/host_shaders/taa_comp.h"
 #include "video_core/host_shaders/taa_sharpen_comp.h"
 #include "video_core/host_shaders/taa_sharpen_ldr_comp.h"
@@ -58,6 +61,13 @@ bool SwitchOn(const char* name) {
 bool OptIn(const char* name) {
     const char* v = std::getenv(name);
     return v && v[0] == '1';
+}
+/// BB_UPSCALER_PREPARE=0: the upscaler as before Supermedo 4c59e6304's two changes: the GPU wait at
+/// every creation of its images (EnsureResources), and no early creation on a menu frame
+/// (PrepareScaled). Read once.
+bool UpscalerPrepareOn() {
+    static const bool on = SwitchOn("BB_UPSCALER_PREPARE");
+    return on;
 }
 /// A load ending or a respawn (BbSettings::history_cuts) drops the upscaler's history.
 bool HistoryCutOn() {
@@ -174,6 +184,13 @@ struct DumpImage {
     const char* format;
     vk::ImageAspectFlagBits aspect = vk::ImageAspectFlagBits::eColor;
 };
+
+/// The object motion target as it is stored (runtime_info.h, MotionVectors::packed).
+DumpImage ObjectMotionDump(vk::Image image, u32 width, u32 height) {
+    const bool packed = Shader::MotionVectors::packed;
+    return {image, width, height, MotionTarget::BytesPerPixel(packed), "objects",
+            packed ? "rg32ui" : "rgba32f"};
+}
 
 /// Copies `images` into host buffers after the commands recorded so far and writes them to
 /// files once the GPU is done.
@@ -358,12 +375,16 @@ bool TemporalUpscaler::Active() const {
            !BbToggle::Disabled(1u << 24);
 }
 
-bool TemporalUpscaler::ReactiveOn() const {
+ParticleMask::Mask TemporalUpscaler::MaskKind() const {
     // FSR 3.1 takes it as its reactive mask, DLSS as its bias-current-colour mask (RecordFsr4).
     // FSR 4 takes no reactive mask itself: the mask blends its output afterwards
-    // (RecordFsr4Reactive). TAA has no use for it.
-    return BbSettings::Get().reactive && !BbToggle::Disabled(1u << 27) &&
-           BbSettings::Get().upscaler != BbSettings::UpscalerTaa;
+    // (RecordFsr4Reactive). TAA takes the particle mask only, blended the same way.
+    const auto& settings = BbSettings::Get();
+    if (BbToggle::Disabled(1u << 27)) {
+        return ParticleMask::Mask::None;
+    }
+    return ParticleMask::Choose(settings.reactive, settings.ParticleMaskOn(),
+                                settings.upscaler == BbSettings::UpscalerTaa);
 }
 
 void TemporalUpscaler::RecordFsr4Reactive(vk::CommandBuffer cmdbuf, vk::ImageView color, u32 w,
@@ -388,7 +409,9 @@ void TemporalUpscaler::RecordFsr4Reactive(vk::CommandBuffer cmdbuf, vk::ImageVie
         {.dstBinding = 2, .descriptorCount = 1,
          .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &out},
     }};
-    const std::array<float, 5> push{float(w), float(h), jitter[0], jitter[1], 1.0f};
+    const std::array<float, 6> push{
+        float(w), float(h), jitter[0], jitter[1], 1.0f,
+        MaskKind() == ParticleMask::Mask::Particles ? 1.0f : 0.0f};
     cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *fsr4_reactive_pipeline);
     cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *fsr4_reactive_pipeline_layout, 0,
                                 writes);
@@ -601,6 +624,11 @@ void TemporalUpscaler::OnDispatch(u64 cs_hash) {
     if (cs_hash != trigger_hash) {
         return;
     }
+    // Where the tonemapped frame is upscaled later (RunScaled), the particle mask is taken here:
+    // the scene is complete, and Run() below takes it at the same place.
+    if (UiComposed() && MaskKind() == ParticleMask::Mask::Particles) {
+        TakeMask();
+    }
     if (!done_this_frame && !failed && !UiComposed()) {
         done_this_frame = true;
         // bbport: a frame with several G-buffer passes is a menu's 3D preview (character
@@ -633,8 +661,14 @@ bool TemporalUpscaler::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool hdr) {
         return true;
     }
     const auto device = instance.GetDevice();
-    // FSR 4 owns no portable FSR 3 context, but its images can still be in flight.
-    scheduler.Finish();
+    // FSR 4 owns no portable FSR 3 context, but its images can still be in flight. bbport: not
+    // the first time: nothing of ours is in use then (the FSR 3 context creation does not submit
+    // on the queue), and the wait stood behind the uploads of the load that just ended, in the
+    // first frame of the world. Every later creation (a size or upscaler change) still waits.
+    // BB_UPSCALER_PREPARE=0: the wait every time, as before (after Supermedo 4c59e6304).
+    if (resources_made || !UpscalerPrepareOn()) {
+        scheduler.Finish();
+    }
     resources_ready = false;
     if (context) {
         ffxVkPortableUpscaleContextDestroy(context);
@@ -783,6 +817,7 @@ bool TemporalUpscaler::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool hdr) {
     mask_ready = false;
     reset = true;
     resources_ready = true;
+    resources_made = true;
     resources_fsr4 = use_fsr4;
     resources_taa = use_taa;
     if (use_taa) {
@@ -871,6 +906,7 @@ void TemporalUpscaler::CreatePipelines() {
     merge_pipeline = compute(UPSCALE_MERGE_COMP, *merge_pipeline_layout);
     storage_layout(3, reactive_desc_layout, reactive_pipeline_layout, 3 * sizeof(float));
     reactive_pipeline = compute(UPSCALE_REACTIVE_COMP, *reactive_pipeline_layout);
+    particle_mask_pipeline = compute(PARTICLE_MASK_COMP, *reactive_pipeline_layout);
     {
         const std::array<vk::DescriptorSetLayoutBinding, 2> bindings{{
             {.binding = 0, .descriptorType = vk::DescriptorType::eSampledImage,
@@ -952,7 +988,7 @@ void TemporalUpscaler::CreatePipelines() {
         fsr4_reactive_desc_layout = Check(device.createDescriptorSetLayoutUnique({
             .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
             .bindingCount = u32(bindings.size()), .pBindings = bindings.data()}));
-        const vk::PushConstantRange push{vk::ShaderStageFlagBits::eCompute, 0, 5 * sizeof(float)};
+        const vk::PushConstantRange push{vk::ShaderStageFlagBits::eCompute, 0, 6 * sizeof(float)};
         fsr4_reactive_pipeline_layout = Check(device.createPipelineLayoutUnique({
             .setLayoutCount = 1, .pSetLayouts = &*fsr4_reactive_desc_layout,
             .pushConstantRangeCount = 1, .pPushConstantRanges = &push}));
@@ -1202,7 +1238,7 @@ void TemporalUpscaler::DebugView(vk::Image target, bool ldr, u32 w, u32 h, u32 o
     const vk::ImageView target_view = ldr ? UiStorageView(target) : *output_view;
     const vk::ImageView objects = camera_motion.ObjectMotionView();
     scheduler.RecordCrumb({.name = "TAA debug view"}, [target, target_view, mask = *reactive_view,
-                      motion = *motion_view, objects = objects ? objects : *motion_view,
+                      motion = *motion_view, objects,
                       push = std::array<u32, 3>{mode, w, h}, ow, oh,
                       pipeline = ldr ? *debug_ldr_pipeline : *debug_pipeline,
                       layout = *debug_pipeline_layout](vk::CommandBuffer cmdbuf) {
@@ -1246,7 +1282,7 @@ void TemporalUpscaler::DebugView(vk::Image target, bool ldr, u32 w, u32 h, u32 o
 void TemporalUpscaler::OnBlendedSceneDraw() {
     // The mask is opt-in (menu, BB_REACTIVE=1): on Bloodborne's thin mist it trades trails for
     // jitter shimmer, which looked worse. Toggle 1 << 27 switches it off.
-    if (snapshot_taken || !scene_color || !Active() || !ReactiveOn()) {
+    if (snapshot_taken || !scene_color || !Active() || MaskKind() != ParticleMask::Mask::Blended) {
         return;
     }
     snapshot_taken = true;
@@ -1268,6 +1304,37 @@ void TemporalUpscaler::OnBlendedSceneDraw() {
         failed = true;
         return;
     }
+    SnapshotScene(color, reduced, w, h);
+}
+
+void TemporalUpscaler::OnParticleDraw() {
+    if (snapshot_taken || MaskKind() != ParticleMask::Mask::Particles || !scene_color || !Active()) {
+        return;
+    }
+    snapshot_taken = true;
+    auto& color = texture_cache.GetImage(scene_color);
+    const bool reduced = ReducedScene(color);
+    const auto scene = Scaled() ? SceneSize(color.info.size.width, color.info.size.height)
+                                : std::array<u32, 2>{color.info.size.width, color.info.size.height};
+    const u32 w = reduced ? scene_targets.Size().width : scene[0];
+    const u32 h = reduced ? scene_targets.Size().height : scene[1];
+    // Only into images the upscaler has made already: a menu's small 3D preview has another size,
+    // and TAA would fail for good on it. The first upscaled frame goes without a mask.
+    if (!resources_ready || w != width || h != height ||
+        color.info.pixel_format != vk::Format::eR16G16B16A16Sfloat ||
+        !(color.usage_flags & vk::ImageUsageFlagBits::eTransferSrc)) {
+        return;
+    }
+    static bool told = false;
+    if (!told) {
+        told = true;
+        std::printf("Upscaler: particle mask: the scene (%ux%u) is copied before the frame's first particle draw\n",
+                    w, h);
+    }
+    SnapshotScene(color, reduced, w, h);
+}
+
+void TemporalUpscaler::SnapshotScene(VideoCore::Image& color, bool reduced, u32 w, u32 h) {
     scheduler.EndRendering();
     vk::Image source = color.GetImage();
     vk::ImageLayout source_layout = vk::ImageLayout::eTransferSrcOptimal;
@@ -1318,7 +1385,15 @@ void TemporalUpscaler::OnBlendedSceneDraw() {
 }
 
 void TemporalUpscaler::OnSceneComposite() {
-    if (!opaque_valid || mask_ready || failed || !ReactiveOn()) {
+    // The particle mask waits for the finished scene (OnDispatch): particles can follow this
+    // pass, and what a fog adds is left out by the mask itself.
+    if (MaskKind() == ParticleMask::Mask::Blended) {
+        TakeMask();
+    }
+}
+
+void TemporalUpscaler::TakeMask() {
+    if (!opaque_valid || mask_ready || failed || !scene_color || !ReactiveOn()) {
         return;
     }
     auto& color = texture_cache.GetImage(scene_color);
@@ -1358,14 +1433,20 @@ bool TemporalUpscaler::RecordReactive(vk::ImageView color_view) {
     }
     const vk::Image reactive = vk::Image(reactive_image);
     const vk::ImageView opaque = *opaque_view, mask = *reactive_view;
-    const vk::Pipeline pipeline = *reactive_pipeline;
+    const bool particles = MaskKind() == ParticleMask::Mask::Particles;
+    const vk::Pipeline pipeline = particles ? *particle_mask_pipeline : *reactive_pipeline;
     const vk::PipelineLayout layout = *reactive_pipeline_layout;
     const u32 w = width, h = height;
     // Relative color change times the scale (default 1), zero below the threshold (0.2), at
     // most the maximum (0.9, never fully reactive) — the defaults of AMD's mask generator.
     const auto& settings = BbSettings::Get();
-    const std::array<float, 3> params{settings.reactive_scale, settings.reactive_max,
-                                      settings.reactive_threshold};
+    // The particle mask: full where half of the pixel's light is the particle's (bbhost
+    // 6b4b168e2); the maximum holds for FSR and DLSS only, TAA gives all of it back.
+    const bool taa = settings.upscaler == BbSettings::UpscalerTaa;
+    const std::array<float, 3> params =
+        particles ? std::array<float, 3>{2.0f, taa ? 1.0f : settings.reactive_max.load(), 0.05f}
+                  : std::array<float, 3>{settings.reactive_scale, settings.reactive_max,
+                                         settings.reactive_threshold};
     scheduler.RecordCrumb({.name = "TAA reactive mask"}, [=](vk::CommandBuffer cmdbuf) {
         const vk::ImageMemoryBarrier2 to_write{
             .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
@@ -1528,6 +1609,9 @@ void TemporalUpscaler::Run() {
     BbSections::Scope eval_scope{BbSections::UpscalerEval};
     if (BbSettings::Get().upscaler == BbSettings::UpscalerTaa) {
         RecordTaa(cmdbuf, input_color_view, input_depth_view);
+        if (has_reactive) {
+            RecordFsr4Reactive(cmdbuf, input_color_view, w, h, ow, oh);
+        }
         dispatched = true;
     } else if (UseFsr4()) {
         dispatched = RecordFsr4(cmdbuf, {input_color, input_color_view, w, h, color.info.pixel_format},
@@ -1632,7 +1716,7 @@ void TemporalUpscaler::Run() {
                        {{input_depth, w, h, 4, "depth", "f32", vk::ImageAspectFlagBits::eDepth}});
             if (const auto object = camera_motion.ObjectMotionImage(w, h); object) {
                 DumpImages(instance, scheduler, cmdbuf, dump,
-                           {{object, w, h, 16, "objects", "rgba32f"}});
+                           {ObjectMotionDump(object, w, h)});
             }
         }
         // The result replaces the scene color's RGB (its alpha carries data for the post).
@@ -1648,12 +1732,12 @@ void TemporalUpscaler::Run() {
                                                  .imageLayout = vk::ImageLayout::eGeneral};
         const vk::DescriptorImageInfo mask_info{.imageView = *reactive_view,
                                                 .imageLayout = vk::ImageLayout::eGeneral};
-        // Sampled for the debug view only; the object image falls back to the motion image.
+        // Sampled for the debug view only; RecordMotion above has always bound one.
         const vk::ImageView objects = camera_motion.ObjectMotionView();
         const vk::DescriptorImageInfo motion_info{.imageView = *motion_view,
                                                   .imageLayout = vk::ImageLayout::eGeneral};
         const vk::DescriptorImageInfo objects_info{
-            .imageView = objects ? objects : *motion_view,
+            .imageView = objects,
             .imageLayout = vk::ImageLayout::eGeneral};
         const std::array<vk::WriteDescriptorSet, 5> writes = {{
             {.dstBinding = 0,
@@ -2220,6 +2304,43 @@ void TemporalUpscaler::PrepareUiDepth(VideoCore::ImageId depth_id) {
     });
 }
 
+// bbport: the first scaled world frame made the upscaler's images and the DLSS feature (a hitch
+// of 100 ms and more with DLSS: the feature alone ~40 ms in nvngx_dlss). A menu or loading frame
+// (RunUiOnly with no world) makes them instead, once, for the size the first world frame asks
+// for (SceneSize: the game's render size once a camera reported it, BB_RENDER_RES before), with
+// the settings its Record would use (LDR input). A wrong guess costs only the re-creation
+// that frame would have made anyway (EnsureResources / the DLSS key compare). The log line:
+//   Upscaler: <w>x<h> -> <ow>x<oh> images[ and DLSS feature] made ahead on a menu frame in <ms> ms
+// BB_UPSCALER_PREPARE=0: not made ahead (after Supermedo 4c59e6304 PrepareScaled).
+void TemporalUpscaler::PrepareScaled() {
+    if (scaled_prepared || !UpscalerPrepareOn() || !Scaled() || !Active() || failed ||
+        HdrChannel::Native16() || BbSettings::Get().upscaler == BbSettings::UpscalerTaa) {
+        return;
+    }
+    scaled_prepared = true;
+    const auto [w, h] = SceneSize(~0u, ~0u);
+    const u32 ow = target_width, oh = target_height;
+    if (w == 0 || h == 0 || w > ow || h > oh) {
+        return;
+    }
+    const auto start = std::chrono::steady_clock::now();
+    if (!EnsureResources(w, h, ow, oh, false)) {
+        return;
+    }
+    const char* made = "";
+    if (UseFsr4() && BbSettings::Get().upscaler == BbSettings::UpscalerDlss && dlss) {
+        scheduler.EndRendering();
+        const int result = dlss->Prepare(scheduler.CommandBuffer(), w, h, ow, oh, false,
+                                         BbSettings::ModelPreset(applied_preset));
+        made = result > 0 ? " and DLSS feature"
+               : result < 0 ? " (DLSS feature failed; the first world frame retries)" : "";
+    }
+    std::printf("Upscaler: %ux%u -> %ux%u images%s made ahead on a menu frame in %.1f ms\n", w, h,
+                ow, oh, made,
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
+                    .count());
+}
+
 void TemporalUpscaler::RunUiOnly(VideoCore::ImageId color_id, VideoCore::ImageId depth_id,
                                  bool world) {
     if (auto* profiler = GpuProfiler::Get()) {
@@ -2366,6 +2487,11 @@ void TemporalUpscaler::RunUiOnly(VideoCore::ImageId color_id, VideoCore::ImageId
     done_this_frame = ui_phase = true;
     ui_color = color_id;
     ui_depth = depth_id;
+    // bbport: a frame with no world (title, menus, loading) makes the scaled path's images and
+    // the DLSS feature ahead, once (BB_UPSCALER_PREPARE=0: not; after Supermedo 4c59e6304).
+    if (!world) {
+        PrepareScaled();
+    }
 }
 
 void TemporalUpscaler::RunScaled() {
@@ -2483,6 +2609,9 @@ void TemporalUpscaler::RunScaled() {
         bool ok4 = true;
         if (BbSettings::Get().upscaler == BbSettings::UpscalerTaa) {
             RecordTaa(cmdbuf, color_view, depth_view);
+            if (mask_ready && ReactiveOn()) {
+                RecordFsr4Reactive(cmdbuf, color_view, w, h, ow, oh);
+            }
         } else {
             if (BbSettings::Get().upscaler == BbSettings::UpscalerDlss) {
             ok4 = RecordFsr4(cmdbuf,
@@ -2637,7 +2766,7 @@ void TemporalUpscaler::RunScaled() {
                 // inputs: only dump it when it matches, to avoid an out-of-bounds GPU copy.
                 if (const auto object = camera_motion.ObjectMotionImage(w, h); object) {
                     DumpImages(instance, scheduler, cmdbuf, dump,
-                               {{object, w, h, 16, "objects", "rgba32f"}});
+                               {ObjectMotionDump(object, w, h)});
                 }
             }
         }
@@ -3321,6 +3450,9 @@ void TemporalUpscaler::RunPsychoScaled() {
         bool ok4 = true;
         if (BbSettings::Get().upscaler == BbSettings::UpscalerTaa) {
             RecordTaa(cmdbuf, color_view, depth_view);
+            if (mask_ready && ReactiveOn()) {
+                RecordFsr4Reactive(cmdbuf, color_view, w, h, ow, oh);
+            }
         } else {
             ok4 = RecordFsr4(cmdbuf,
                 {color_image, color_view, color_width, color_height, color_format},
@@ -3382,7 +3514,7 @@ void TemporalUpscaler::RunPsychoScaled() {
                 // inputs: only dump it when it matches, to avoid an out-of-bounds GPU copy.
                 if (const auto object = camera_motion.ObjectMotionImage(w, h); object) {
                     DumpImages(instance, scheduler, cmdbuf, dump,
-                               {{object, w, h, 16, "objects", "rgba32f"}});
+                               {ObjectMotionDump(object, w, h)});
                 }
             }
         }

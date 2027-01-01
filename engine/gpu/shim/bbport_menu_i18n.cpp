@@ -16,6 +16,7 @@ struct Entry {
 };
 
 constexpr Entry kSpanish[] = {
+    {"A game file is damaged: %s. Repair or copy the game again.", "Un archivo del juego está dañado: %s. Repara o vuelve a copiar el juego."},
     {"Deeper parallax surfaces", "Superficies de parallax más profundas"},
     {"Hide mouse cursor",
      "Ocultar el cursor del ratón"},
@@ -168,10 +169,10 @@ constexpr Entry kSpanish[] = {
      "(patches/Bloodborne.xml). El desenfoque de movimiento y las sombras de luces dinámicas "
      "cargan notablemente la GPU."},
     {"Free camera: hold Cross and press L3 (keyboard: Space + Z). Debug menu: left touchpad "
-     "/ Tab. Requires DbgFont14h.ccm and DbgFont14h.tpf in dvdroot_ps4/font from Nexus mod "
+     "/ Tab. Requires DbgFont14h.ccm and DbgFont14h.tpf in dvdroot_ps4/adhoc/font from Nexus mod "
      "#253. Right touchpad: Backspace.",
      "Cámara libre: mantén Cross y pulsa L3 (teclado: Space + Z). Menú de depuración: "
-     "touchpad izquierdo / Tab. Requiere DbgFont14h.ccm y DbgFont14h.tpf en dvdroot_ps4/font "
+     "touchpad izquierdo / Tab. Requiere DbgFont14h.ccm y DbgFont14h.tpf en dvdroot_ps4/adhoc/font "
      "del mod #253 de Nexus. Touchpad derecho: Backspace."},
     {"Changes apply after restarting the game",
      "Los cambios se aplican tras reiniciar el juego"},
@@ -322,6 +323,7 @@ constexpr Entry kSpanish[] = {
 };
 
 constexpr Entry kPortugueseBrazil[] = {
+    {"A game file is damaged: %s. Repair or copy the game again.", "Um arquivo do jogo está danificado: %s. Repare ou copie o jogo de novo."},
     {"Deeper parallax surfaces", "Superfícies de parallax mais profundas"},
     {"Hide mouse cursor",
      "Ocultar o cursor do mouse"},
@@ -473,10 +475,10 @@ constexpr Entry kPortugueseBrazil[] = {
      "(patches/Bloodborne.xml). Desfoque de movimento e sombras de luzes dinâmicas pesam "
      "bastante na GPU."},
     {"Free camera: hold Cross and press L3 (keyboard: Space + Z). Debug menu: left touchpad "
-     "/ Tab. Requires DbgFont14h.ccm and DbgFont14h.tpf in dvdroot_ps4/font from Nexus mod "
+     "/ Tab. Requires DbgFont14h.ccm and DbgFont14h.tpf in dvdroot_ps4/adhoc/font from Nexus mod "
      "#253. Right touchpad: Backspace.",
      "Câmera livre: segure Cross e pressione L3 (teclado: Space + Z). Menu de depuração: "
-     "touchpad esquerdo / Tab. Requer DbgFont14h.ccm e DbgFont14h.tpf em dvdroot_ps4/font, "
+     "touchpad esquerdo / Tab. Requer DbgFont14h.ccm e DbgFont14h.tpf em dvdroot_ps4/adhoc/font, "
      "do mod #253 do Nexus. Touchpad direito: Backspace."},
     {"Changes apply after restarting the game",
      "As alterações valem após reiniciar o jogo"},
@@ -627,6 +629,7 @@ constexpr Entry kPortugueseBrazil[] = {
 };
 
 constexpr Entry kFrench[] = {
+    {"A game file is damaged: %s. Repair or copy the game again.", "Un fichier du jeu est endommagé : %s. Réparez ou recopiez le jeu."},
     {"Deeper parallax surfaces", "Surfaces parallax plus profondes"},
     {"Hide mouse cursor",
      "Masquer le curseur de la souris"},
@@ -780,11 +783,11 @@ constexpr Entry kFrench[] = {
      "(patches/Bloodborne.xml). Le flou de mouvement et les ombres des lumières dynamiques "
      "sollicitent fortement le GPU."},
     {"Free camera: hold Cross and press L3 (keyboard: Space + Z). Debug menu: left touchpad "
-     "/ Tab. Requires DbgFont14h.ccm and DbgFont14h.tpf in dvdroot_ps4/font from Nexus mod "
+     "/ Tab. Requires DbgFont14h.ccm and DbgFont14h.tpf in dvdroot_ps4/adhoc/font from Nexus mod "
      "#253. Right touchpad: Backspace.",
      "Caméra libre : maintenez Cross et appuyez sur L3 (clavier : Space + Z). Menu de "
      "débogage : pavé tactile gauche / Tab. Nécessite DbgFont14h.ccm et DbgFont14h.tpf dans "
-     "dvdroot_ps4/font, issus du mod Nexus #253. Pavé tactile droit : Backspace."},
+     "dvdroot_ps4/adhoc/font, issus du mod Nexus #253. Pavé tactile droit : Backspace."},
     {"Changes apply after restarting the game",
      "Les changements s'appliquent après le redémarrage du jeu"},
     {"Apply and restart game",
@@ -934,6 +937,7 @@ constexpr Entry kFrench[] = {
 };
 
 constexpr Entry kGerman[] = {
+    {"A game file is damaged: %s. Repair or copy the game again.", "Eine Spieldatei ist beschädigt: %s. Repariere oder kopiere das Spiel erneut."},
     {"Deeper parallax surfaces", "Tiefere Parallax-Oberflächen"},
     {"Hide mouse cursor",
      "Mauszeiger ausblenden"},
@@ -1087,10 +1091,10 @@ constexpr Entry kGerman[] = {
      "(patches/Bloodborne.xml). Bewegungsunschärfe und Schatten dynamischer Lichter belasten "
      "die GPU spürbar."},
     {"Free camera: hold Cross and press L3 (keyboard: Space + Z). Debug menu: left touchpad "
-     "/ Tab. Requires DbgFont14h.ccm and DbgFont14h.tpf in dvdroot_ps4/font from Nexus mod "
+     "/ Tab. Requires DbgFont14h.ccm and DbgFont14h.tpf in dvdroot_ps4/adhoc/font from Nexus mod "
      "#253. Right touchpad: Backspace.",
      "Freie Kamera: Cross halten und L3 drücken (Tastatur: Space + Z). Debug-Menü: linkes "
-     "Touchpad / Tab. Benötigt DbgFont14h.ccm und DbgFont14h.tpf in dvdroot_ps4/font aus "
+     "Touchpad / Tab. Benötigt DbgFont14h.ccm und DbgFont14h.tpf in dvdroot_ps4/adhoc/font aus "
      "Nexus-Mod #253. Rechtes Touchpad: Backspace."},
     {"Changes apply after restarting the game",
      "Änderungen gelten nach einem Neustart des Spiels"},
@@ -1241,6 +1245,7 @@ constexpr Entry kGerman[] = {
 };
 
 constexpr Entry kItalian[] = {
+    {"A game file is damaged: %s. Repair or copy the game again.", "Un file del gioco è danneggiato: %s. Ripara o copia di nuovo il gioco."},
     {"Deeper parallax surfaces", "Superfici parallax più profonde"},
     {"Hide mouse cursor",
      "Nascondi il cursore del mouse"},
@@ -1394,11 +1399,11 @@ constexpr Entry kItalian[] = {
      "(patches/Bloodborne.xml). Sfocatura di movimento e ombre delle luci dinamiche pesano "
      "molto sulla GPU."},
     {"Free camera: hold Cross and press L3 (keyboard: Space + Z). Debug menu: left touchpad "
-     "/ Tab. Requires DbgFont14h.ccm and DbgFont14h.tpf in dvdroot_ps4/font from Nexus mod "
+     "/ Tab. Requires DbgFont14h.ccm and DbgFont14h.tpf in dvdroot_ps4/adhoc/font from Nexus mod "
      "#253. Right touchpad: Backspace.",
      "Telecamera libera: tieni premuto Cross e premi L3 (tastiera: Space + Z). Menu di "
      "debug: touchpad sinistro / Tab. Richiede DbgFont14h.ccm e DbgFont14h.tpf in "
-     "dvdroot_ps4/font dalla mod Nexus #253. Touchpad destro: Backspace."},
+     "dvdroot_ps4/adhoc/font dalla mod Nexus #253. Touchpad destro: Backspace."},
     {"Changes apply after restarting the game",
      "Le modifiche si applicano dopo il riavvio del gioco"},
     {"Apply and restart game",
@@ -1548,6 +1553,7 @@ constexpr Entry kItalian[] = {
 };
 
 constexpr Entry kPolish[] = {
+    {"A game file is damaged: %s. Repair or copy the game again.", "Plik gry jest uszkodzony: %s. Napraw lub skopiuj grę ponownie."},
     {"Deeper parallax surfaces", "Głębsze powierzchnie parallax"},
     {"Hide mouse cursor",
      "Ukryj kursor myszy"},
@@ -1698,11 +1704,11 @@ constexpr Entry kPolish[] = {
      "(patches/Bloodborne.xml). Rozmycie ruchu i cienie od dynamicznych świateł wyraźnie "
      "obciążają GPU."},
     {"Free camera: hold Cross and press L3 (keyboard: Space + Z). Debug menu: left touchpad "
-     "/ Tab. Requires DbgFont14h.ccm and DbgFont14h.tpf in dvdroot_ps4/font from Nexus mod "
+     "/ Tab. Requires DbgFont14h.ccm and DbgFont14h.tpf in dvdroot_ps4/adhoc/font from Nexus mod "
      "#253. Right touchpad: Backspace.",
      "Wolna kamera: przytrzymaj Cross i naciśnij L3 (klawiatura: Space + Z). Menu "
      "debugowania: lewy touchpad / Tab. Wymaga DbgFont14h.ccm i DbgFont14h.tpf w "
-     "dvdroot_ps4/font z moda Nexus #253. Prawy touchpad: Backspace."},
+     "dvdroot_ps4/adhoc/font z moda Nexus #253. Prawy touchpad: Backspace."},
     {"Changes apply after restarting the game",
      "Zmiany zadziałają po ponownym uruchomieniu gry"},
     {"Apply and restart game",
@@ -1852,6 +1858,7 @@ constexpr Entry kPolish[] = {
 };
 
 constexpr Entry kTurkish[] = {
+    {"A game file is damaged: %s. Repair or copy the game again.", "Bir oyun dosyası bozuk: %s. Oyunu onar veya yeniden kopyala."},
     {"Deeper parallax surfaces", "Daha derin paralaks yüzeyler"},
     {"Hide mouse cursor",
      "Fare imlecini gizle"},
@@ -2002,10 +2009,10 @@ constexpr Entry kTurkish[] = {
      "Efektler, başlangıçta oyun yamalarıyla açılıp kapatılır (patches/Bloodborne.xml). "
      "Hareket bulanıklığı ve dinamik ışıkların gölgeleri GPU'ya belirgin bir yük bindirir."},
     {"Free camera: hold Cross and press L3 (keyboard: Space + Z). Debug menu: left touchpad "
-     "/ Tab. Requires DbgFont14h.ccm and DbgFont14h.tpf in dvdroot_ps4/font from Nexus mod "
+     "/ Tab. Requires DbgFont14h.ccm and DbgFont14h.tpf in dvdroot_ps4/adhoc/font from Nexus mod "
      "#253. Right touchpad: Backspace.",
      "Serbest kamera: Cross'u basılı tutup L3'e basın (klavye: Space + Z). Hata ayıklama "
-     "menüsü: sol touchpad / Tab. Nexus mod #253'ten dvdroot_ps4/font içine DbgFont14h.ccm "
+     "menüsü: sol touchpad / Tab. Nexus mod #253'ten dvdroot_ps4/adhoc/font içine DbgFont14h.ccm "
      "ve DbgFont14h.tpf gerekir. Sağ touchpad: Backspace."},
     {"Changes apply after restarting the game",
      "Değişiklikler oyun yeniden başlatıldıktan sonra uygulanır"},
@@ -2156,6 +2163,7 @@ constexpr Entry kTurkish[] = {
 };
 
 constexpr Entry kChinese[] = {
+    {"A game file is damaged: %s. Repair or copy the game again.", "游戏文件已损坏：%s。请修复或重新复制游戏。"},
     {"Deeper parallax surfaces", "更深的视差表面"},
     {"Off", "关闭"},
     {"Infinite", "无限"},
@@ -2166,8 +2174,7 @@ constexpr Entry kChinese[] = {
     {"+1 Insight", "+1 灵视"},
     {"Added to the character in the world, up to the game's limits (999,999,999 Blood Echoes, 99 Insight). They are saved with your character: turning cheats off does not take them back.", "添加到当前世界中的角色，最多为 999,999,999 血之回响、99 灵视。结果会随角色存档保存，关闭修改器不会撤回。"},
     {"HDR output", "HDR 输出"},
-    {"HDR output (restart required)", "HDR 输出（需重启游戏）"},
-    {"Shows the game's SDR picture on an HDR display without washed-out colors, with optional highlight expansion. Windows HDR must be on (Settings > Display > Use HDR). Turning it on or off applies after restarting the game.", "在 HDR 显示器上显示游戏的 SDR 画面，避免颜色发灰，并可扩展高光亮度。请先在 Windows“设置 > 显示”中开启 HDR。开启或关闭此功能后需重启游戏。"},
+    {"Shows the game's SDR picture on an HDR display without washed-out colors, with optional highlight expansion. Windows HDR must be on (Settings > Display > Use HDR). Turning it on or off applies at once; with DLSS frame generation loaded, or while Native+ runs, it applies after restarting the game.", "在 HDR 显示器上显示游戏的 SDR 画面，避免颜色发灰，并可扩展高光亮度。请先在 Windows“设置 > 显示”中开启 HDR。开启或关闭此功能会立即生效；加载了 DLSS 帧生成或 Native+ 正在运行时，需重启游戏后生效。"},
     {"Not active: the display offers no HDR format (is Windows HDR on?)", "未启用：显示器未提供 HDR 格式，请检查 Windows HDR 是否开启。"},
     {"Active: scRGB (FP16)", "已启用：scRGB（FP16）"},
     {"Active: HDR10 (PQ, BT.2020)", "已启用：HDR10（PQ、BT.2020）"},
@@ -2243,7 +2250,7 @@ constexpr Entry kChinese[] = {
     {"Lowest (2)", "最低（2）"},
     {"Model detail", "模型细节"},
     {"Effects are enabled and disabled by game patches at startup (patches/Bloodborne.xml). Motion blur and shadows from dynamic lights place a significant load on the GPU.", "特效通过启动时的游戏补丁启用或关闭（patches/Bloodborne.xml）。运动模糊和动态光源阴影会显著增加显卡负载。"},
-    {"Free camera: hold Cross and press L3 (keyboard: Space + Z). Debug menu: left touchpad / Tab. Requires DbgFont14h.ccm and DbgFont14h.tpf in dvdroot_ps4/font from Nexus mod #253. Right touchpad: Backspace.", "自由镜头：按住 × 键再按 L3，键盘为 Space + Z。调试菜单：触摸板左侧或 Tab。需要 Nexus 模组 #253 提供的 DbgFont14h.ccm 和 DbgFont14h.tpf，放入 dvdroot_ps4/font。触摸板右侧对应 Backspace。"},
+    {"Free camera: hold Cross and press L3 (keyboard: Space + Z). Debug menu: left touchpad / Tab. Requires DbgFont14h.ccm and DbgFont14h.tpf in dvdroot_ps4/adhoc/font from Nexus mod #253. Right touchpad: Backspace.", "自由镜头：按住 × 键再按 L3，键盘为 Space + Z。调试菜单：触摸板左侧或 Tab。需要 Nexus 模组 #253 提供的 DbgFont14h.ccm 和 DbgFont14h.tpf，放入 dvdroot_ps4/adhoc/font。触摸板右侧对应 Backspace。"},
     {"Changes apply after restarting the game", "修改需重启游戏后生效"},
     {"Apply and restart game", "应用并重启游戏"},
     {"Cheats", "修改器"},
